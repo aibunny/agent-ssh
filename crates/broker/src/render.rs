@@ -11,6 +11,7 @@ const MAX_ARG_VALUE_LEN: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct CompiledProfile {
     placeholders: BTreeSet<String>,
+    allowed_values: BTreeMap<String, Vec<String>>,
     tokens: Vec<TemplateToken>,
 }
 
@@ -66,10 +67,30 @@ impl CompiledProfile {
             });
         }
 
+        for (name, values) in &profile.allowed_values {
+            if !placeholders.contains(name) || values.is_empty() {
+                return Err(BrokerError::UnsafeTemplate {
+                    profile: profile_name.to_string(),
+                    reason: format!(
+                        "allowed_values.{name} must name a placeholder and list at least one value"
+                    ),
+                });
+            }
+        }
+
         Ok(Self {
+            allowed_values: profile.allowed_values.clone(),
             placeholders,
             tokens,
         })
+    }
+
+    /// Placeholders, each with its permitted values (empty means any).
+    pub fn args(&self) -> BTreeMap<String, Vec<String>> {
+        let allowed = |name| self.allowed_values.get(name).cloned().unwrap_or_default();
+        (self.placeholders.iter())
+            .map(|name| (name.clone(), allowed(name)))
+            .collect()
     }
 
     pub fn render(
@@ -123,6 +144,16 @@ impl CompiledProfile {
                         });
                     }
 
+                    if let Some(allowed) = self.allowed_values.get(name)
+                        && !allowed.contains(value)
+                    {
+                        return Err(BrokerError::ArgumentNotAllowed {
+                            profile: profile_name.to_string(),
+                            name: name.clone(),
+                            allowed: allowed.join(", "),
+                        });
+                    }
+
                     rendered.push(shell_escape(value));
                 }
             }
@@ -156,7 +187,7 @@ fn is_placeholder_name(value: &str) -> bool {
     chars.all(|char| matches!(char, 'a'..='z' | '0'..='9' | '_' | '-'))
 }
 
-fn is_safe_literal_token(token: &str) -> bool {
+pub(crate) fn is_safe_literal_token(token: &str) -> bool {
     token.chars().all(|char| {
         matches!(
             char,
@@ -177,19 +208,17 @@ fn is_safe_literal_token(token: &str) -> bool {
     })
 }
 
-/// Single-quote escape suitable for POSIX shells.
-/// Single quotes in the value are handled with the `'"'"'` splice.
-fn shell_escape(value: &str) -> String {
-    if value.is_empty() {
-        return "''".to_string();
-    }
-
+/// Quote a value as one word for a POSIX shell.
+///
+/// Backslashes go outside the single quotes, because fish treats `\'` inside
+/// them as an escape and would end the word somewhere else.
+pub(crate) fn shell_escape(value: &str) -> String {
     let mut escaped = String::from("'");
     for char in value.chars() {
-        if char == '\'' {
-            escaped.push_str("'\"'\"'");
-        } else {
-            escaped.push(char);
+        match char {
+            '\'' => escaped.push_str("'\"'\"'"),
+            '\\' => escaped.push_str("'\\\\'"),
+            _ => escaped.push(char),
         }
     }
     escaped.push('\'');
@@ -210,7 +239,28 @@ mod tests {
             description: None,
             template: template.to_string(),
             requires_approval: false,
+            allowed_values: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn allowed_values_limit_the_named_placeholder_only() {
+        let mut logs = profile("journalctl -u {{service}} --since {{since}}");
+        logs.allowed_values
+            .insert("service".to_string(), vec!["api".to_string()]);
+        let compiled = CompiledProfile::compile("logs", &logs).expect("compile");
+        let render = |service: &str| {
+            let args = [("service", service), ("since", "5 min ago")]
+                .map(|(name, value)| (name.to_string(), value.to_string()));
+            compiled.render("logs", &args.into())
+        };
+        render("api").expect("listed value");
+        let error = render("sshd").expect_err("unlisted value").to_string();
+        assert!(error.contains("must be one of: api"), "{error}");
+
+        logs.allowed_values
+            .insert("typo".to_string(), vec!["x".to_string()]);
+        CompiledProfile::compile("logs", &logs).expect_err("unknown placeholder");
     }
 
     // ── Template compilation ─────────────────────────────────────────────────

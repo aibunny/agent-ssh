@@ -1,38 +1,52 @@
 # Architecture
 
-## Overview
+`agent-ssh` is one program. There is no daemon. Each call loads the config, decides, runs `ssh` if the request is permitted, and exits. `agent-ssh mcp` does the same for each tool call and stays open until its input ends.
 
-`agent-ssh` is split into small Rust crates so security-sensitive logic is centralized in broker code rather than distributed across interface layers.
+## Crates
 
-## Crate Boundaries
+- `agent-ssh-common` (`crates/common`): parses and validates the config, and defines the audit event and session types.
+- `agent-ssh-broker` (`crates/broker`): decides and runs. It matches command rules, renders profiles, stores approvals, issues certificates, runs `ssh`, and holds sessions.
+- `agent-ssh-mcp` (`crates/mcp`): `AgentSshClient`, which writes each decision to the audit log, and the MCP server.
+- `agent-ssh-cli` (`crates/cli`): the `agent-ssh` command. It also decides whether the caller is an agent or the operator.
 
-- `agent-ssh-common`: config types, domain identifiers, validation, and shared error types
-- `agent-ssh-broker`: alias registry, policy checks, safe profile rendering, signer abstraction, approval handling, and audit logging
-- `agent-ssh-cli`: command-line interface for validation, inspection, and run planning
-- `agent-ssh-mcp`: agent-facing wrapper that loads config, persists audit events, and exposes broker/session helpers
+The CLI and the MCP server both call `AgentSshClient`, so the same policy and the same audit log apply to both.
 
-## Request Flow
+## How a command runs
 
-1. CLI loads and validates a TOML config.
-2. Broker resolves the server by exact alias.
-3. Broker verifies the requested profile is allowed for that server.
-4. Broker checks approval requirements.
-5. Broker renders the profile template using validated placeholder arguments.
-6. Broker writes a structured audit event.
-7. The executor runs system OpenSSH using the auth mode configured for that server.
+1. The broker finds the server by its exact alias. For a session, it reads the alias from the session record.
+2. It matches the command against the server's command sets, or renders the profile.
+3. If the request needs approval, it looks for a matching approval. If there is none, it records a request and refuses.
+4. It writes a `planned` or `blocked` audit event. If the write fails, the command does not run.
+5. It uses the approval. An approval for one use is a file, and deleting the file uses it, so two callers cannot share it.
+6. It prepares a private temporary directory with what the connection needs: a new key and certificate, the pinned host key, or a helper that reads the password from the keychain.
+7. It runs `ssh` with no standard input, limits on output, and a deadline.
+8. It deletes the directory, writes an `executed` or `failed` audit event, and returns the output.
 
-For persistent agent workflows, the agent-facing layer opens a broker-held
-ControlMaster session once, then multiplexes later commands over that same SSH
-connection until the session is closed or expires.
+`agent-ssh run` and the MCP option `check_only` stop after step 4.
 
-## Security Boundaries
+## SSH options
 
-- Raw host details are configuration-only data.
-- Agents interact through aliases and profile names.
-- Profile templates use a restricted grammar so operators cannot accidentally configure shell pipelines and inline command substitution.
-- Signer selection is separated from request validation so certificate issuance can be hardened independently.
-- Audit writing is centralized in broker code so blocked and successful decisions follow the same record shape.
+The broker runs the system `ssh`. For keys and certificates it permits only public-key authentication and never prompts. It turns off agent forwarding and X11 forwarding. With certificates, it also ignores the SSH agent and refuses the account's plain keys. `agent-ssh exec --dry-run` prints the full command.
 
-## Current Execution Status
+## Sessions
 
-This milestone ships publickey-only system OpenSSH as the secure default. It also includes a compatibility-only `legacy_password` lane that uses broker-managed askpass plus opaque secret references for migration scenarios. Full broker-managed short-lived certificate material is still a later milestone, and the code remains separated so signer-backed identity injection can land without weakening the foundation.
+A session is an OpenSSH `ControlMaster` connection. OpenSSH closes it after the idle timeout. A detached process closes it at the end of its lifetime. Both limits hold even if nobody calls the broker again.
+
+If the shared connection is gone, a session command fails. It does not open a new connection.
+
+## Files
+
+The broker keeps its state in the directory that contains the audit log:
+
+| Path | Content |
+|---|---|
+| `audit.jsonl` | The audit log, one JSON event on each line. The name comes from `audit_log_path`. |
+| `approvals/` | Active approvals, one file each. |
+| `requests/` | Requests that wait for the operator. |
+| `sessions/` | Open sessions. |
+
+## MCP
+
+The server reads one JSON-RPC message from each line of standard input and answers on standard output. It supports protocol version 2026-07-28 and the `initialize` versions from 2024-11-05 to 2025-11-25. It has tools only, and it runs one call at a time, so a slow command delays the next call.
+
+The reasons for these choices are in the [design of the change that introduced them](../openspec/changes/enforce-broker-boundary/design.md).

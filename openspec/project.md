@@ -2,17 +2,17 @@
 
 ## Mission
 
-Build a highly secure Rust-based SSH broker that lets agentic AI systems access remote servers without ever receiving passwords or long-lived reusable SSH private keys.
+Build a Rust SSH broker that lets AI agents run permitted commands on remote servers without receiving passwords or SSH private keys. The agent cannot read them only if the broker runs as its own OS account.
 
 ## Product Constraints
 
 - Broker implementation MUST be Rust only.
 - Configuration MUST be TOML only.
-- The secure default MUST use named server aliases and named command profiles; arbitrary shell execution MAY exist only inside explicit approval-gated unrestricted sessions.
+- Callers MUST name servers by alias. A command MUST match a command set or a profile, or have an approval for its exact text. Any other command MAY run only inside an approval-gated unrestricted session.
 - The broker MUST default to deny on ambiguous, missing, or unsafe input.
-- The broker MUST never rely on password authentication. Root login MAY be used only as an explicit break-glass exception, remains strongly discouraged, and must not change the default certificate-first policy.
-- The broker MUST be designed around short-lived SSH certificates and broker-owned execution.
-- System OpenSSH is the initial transport target.
+- Certificate authentication MUST stay the default. Password authentication MAY be used only through `auth_method = "legacy_password"`, which always needs approval. Root login MAY be used only with `root_login_acknowledged = true`.
+- The broker MUST run `ssh` itself and MUST issue a new certificate for each certificate connection.
+- The transport is the system OpenSSH client.
 
 ## Repository Conventions
 
@@ -26,9 +26,9 @@ Build a highly secure Rust-based SSH broker that lets agentic AI systems access 
 ## Architecture Conventions
 
 - `crates/common`: shared domain types, configuration parsing, validation, and errors.
-- `crates/broker`: policy evaluation, alias resolution, profile rendering, signer abstraction, approvals, and audit orchestration.
-- `crates/cli`: end-user CLI surface.
-- `crates/mcp`: agent-facing interface layer.
+- `crates/broker`: command rules, profiles, approvals, certificates, SSH execution, sessions, and audit records.
+- `crates/cli`: the `agent-ssh` command.
+- `crates/mcp`: `AgentSshClient` and the MCP server.
 
 ## Security Conventions
 

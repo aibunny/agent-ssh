@@ -1,0 +1,72 @@
+# agent-ssh config. Change the values marked CHANGE ME, then run:
+#   agent-ssh config validate
+#   agent-ssh exec --server my-server --cmd "df -h"
+
+[broker]
+# Every request and command is recorded here. View it with `agent-ssh audit`.
+# Relative paths start from this file's directory.
+audit_log_path = "./data/audit.jsonl"
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+# A command set is a list of permitted command forms.
+#   systemctl status        these words, exactly
+#   [-n= --no-pager]        permitted flags; `=` means the flag takes a value
+#   -u=api  -f=/etc/app/*   permitted values for a flag
+#   *                       any one word that is not a flag
+#   /var/log/*              one path under /var/log
+#   ...                     the last word may repeat
+# Commands joined with |, &&, || or ; must each match a rule.
+
+[commands.diagnose]
+description = "Look at the system without changing it"
+rules = [
+  "uptime",
+  "date",
+  "hostname",
+  "id",
+  "uname [-a]",
+  "df [-h -T -i]",
+  "free [-h -m]",
+  "ps aux",
+  "ps -ef",
+  "ss [-t -l -n -u -p]",
+  "ls [-l -a -h -t -r] * ...",
+  "du [-s -h -x --max-depth=] * ...",
+  "systemctl status [--no-pager -l -n=] * ...",
+  "systemctl is-active * ...",
+  "systemctl list-units [--type= --state= --failed --no-pager]",
+  "journalctl [-u= -n= -p= -r -k -b --since= --until= --no-pager]",
+  "docker ps [-a]",
+  "docker logs [--tail= --since= -t] *",
+  "tail [-n=] /var/log/* ...",
+  # These read the output of the command before them, not files.
+  "grep [-i -v -E -F -c -n -A= -B= -C=] *",
+  "head [-n=]",
+  "tail [-n=]",
+  "sort [-n -r -u -h -k=]",
+  "uniq [-c]",
+  "wc [-l]",
+]
+
+[commands.restart]
+description = "Restart the application"
+rules = ["sudo -n systemctl restart my-app"]          # CHANGE ME
+
+# ── Servers ───────────────────────────────────────────────────────────────────
+# Servers take the settings of their group. A server's own settings win.
+
+[groups.staging]
+user = "deploy"                                       # CHANGE ME
+environment = "staging"
+auth_method = "key"                 # the SSH key of the account that runs agent-ssh
+allow_commands = ["diagnose"]       # run without asking
+ask_commands = ["restart"]          # need an approval
+ask_unlisted = true                 # you can approve any other command, one at a time
+
+[servers.my-server]
+group = "staging"
+host = "10.0.1.10"                                    # CHANGE ME
+# host_key = "ssh-ed25519 AAAA..."  # pin it: ssh-keyscan -t ed25519 <host>
+
+# More options, including short-lived certificates and separate accounts:
+# https://github.com/aibunny/agent-ssh/blob/main/docs/configuration.md
