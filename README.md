@@ -13,25 +13,32 @@ $ agent-ssh exec --server my-server --cmd "rm -rf /srv/app"
 error: approval is required for command: rm -rf /srv/app on 'my-server'; ask the operator to run `agent-ssh approval grant --request bde9f9e1339c`, then retry
 ```
 
-These docs describe version 0.3.0, which is not released yet. Homebrew, the install script, and the release downloads still give you 0.2.0, which has a different config and fewer commands. To follow these docs, build from source.
-
 ## Install
 
-You need Rust 1.90 or later and an OpenSSH client. The broker runs on Linux and macOS. On Windows, use WSL2.
+You need an OpenSSH client. The broker runs on Linux and macOS. On Windows, use WSL2.
 
-1. Get the source and install the binary:
+With Homebrew:
 
-   ```sh
-   git clone https://github.com/aibunny/agent-ssh
-   cd agent-ssh
-   cargo install --locked --path crates/cli
-   ```
+```sh
+brew tap aibunny/agent-ssh https://github.com/aibunny/agent-ssh
+brew install aibunny/agent-ssh/agent-ssh
+```
 
-2. Check the version. It must be `0.3.0`. The released 0.2.0 binary calls itself `0.1.0`.
+With the install script, which checks the download against the release checksums:
 
-   ```sh
-   agent-ssh --version
-   ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/aibunny/agent-ssh/main/scripts/install.sh | sh
+```
+
+From source, with Rust 1.90 or later:
+
+```sh
+cargo install --locked --git https://github.com/aibunny/agent-ssh agent-ssh-cli
+```
+
+The [releases](https://github.com/aibunny/agent-ssh/releases) also have `.deb` packages for Debian and Ubuntu.
+
+These docs describe version 0.3. If `agent-ssh --version` prints `0.1.0`, you have the older 0.2.0 release. Upgrade it, then read [Upgrading from 0.2](#upgrading-from-02).
 
 ## Create a config
 
@@ -150,10 +157,10 @@ Until you do this, the broker runs as your own user. An agent that runs as you c
 
 1. On macOS, first create an account and a group named `agent-ssh`, with the home directory `/var/lib/agent-ssh` and the shell `/usr/bin/false`. The group must be the account's primary group. On Linux the script creates them.
 
-2. Run the script from the repository. Replace `<agent-user>` with the user that runs the agent:
+2. Get [setup-isolation.sh](scripts/setup-isolation.sh) from this repository and run it. Replace `<agent-user>` with the user that runs the agent:
 
    ```sh
-   sudo scripts/setup-isolation.sh <agent-user> "$(command -v agent-ssh)"
+   sudo bash setup-isolation.sh <agent-user> "$(command -v agent-ssh)"
    ```
 
    That user must not have general `sudo` rights, or it can bypass the broker. The script warns if it finds such a rule.
