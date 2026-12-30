@@ -81,7 +81,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "downloading: ${URL}"
 curl -fsSL --output "${TMP_DIR}/${ARCHIVE}" "${URL}"
 
-# ── Verify checksum (if SHA256SUMS is present in the release) ─────────────────
+# ── Verify checksum ───────────────────────────────────────────────────────────
 
 verify_checksum() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -89,8 +89,8 @@ verify_checksum() {
     elif command -v shasum >/dev/null 2>&1; then
         grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS" | shasum -a 256 -c -
     else
-        echo "warning: no sha256 verification tool found; skipping checksum verification"
-        return 0
+        echo "error: need sha256sum or shasum to check the download" >&2
+        exit 1
     fi
 }
 
@@ -99,7 +99,8 @@ if curl -fsSL --output "${TMP_DIR}/SHA256SUMS" "${CHECKSUMS_URL}" 2>/dev/null; t
     echo "verifying checksum..."
     verify_checksum
 else
-    echo "warning: could not download SHA256SUMS, skipping checksum verification"
+    echo "error: could not download SHA256SUMS to check the download" >&2
+    exit 1
 fi
 
 # ── Extract and install ────────────────────────────────────────────────────────

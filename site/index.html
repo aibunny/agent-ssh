@@ -187,32 +187,26 @@ agent-ssh audit</code></pre>
         <section class="section install-section" id="install">
           <div class="section-intro">
             <p class="eyebrow">install</p>
-            <h2>This page describes 0.3.0. Build it from source.</h2>
+            <h2>Install agent-ssh 0.3.</h2>
           </div>
 
           <div class="install-columns">
             <div class="install-column">
               <h3>macOS and Linux</h3>
-              <p>
-                Version 0.3.0 is not released yet. You need Rust 1.90 or later
-                and an OpenSSH client.
-              </p>
-              <pre><code>git clone https://github.com/aibunny/agent-ssh
-cd agent-ssh
-cargo install --locked --path crates/cli
-agent-ssh --version
+              <p>You need an OpenSSH client.</p>
+              <pre><code>brew tap aibunny/agent-ssh https://github.com/aibunny/agent-ssh
+brew install aibunny/agent-ssh/agent-ssh
+
+curl -fsSL https://raw.githubusercontent.com/aibunny/agent-ssh/main/scripts/install.sh | sh
 
 agent-ssh init
 agent-ssh config validate</code></pre>
             </div>
 
             <div class="install-column">
-              <h3>Released version</h3>
-              <p>These commands install 0.2.0. Its config and commands differ from this page.</p>
-              <pre><code>brew tap aibunny/agent-ssh https://github.com/aibunny/agent-ssh
-brew install agent-ssh
-
-curl -fsSL https://raw.githubusercontent.com/aibunny/agent-ssh/main/scripts/install.sh | sh</code></pre>
+              <h3>From source</h3>
+              <p>You need Rust 1.90 or later.</p>
+              <pre><code>cargo install --locked --git https://github.com/aibunny/agent-ssh agent-ssh-cli</code></pre>
             </div>
 
             <div class="install-column">
