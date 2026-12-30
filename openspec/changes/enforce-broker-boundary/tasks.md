@@ -20,7 +20,7 @@
 
 ## 4. Release and docs
 
-- [ ] 4.1 Homebrew checksums, version check, ARM package, dependency checks
+- [x] 4.1 Homebrew checksums, version check, ARM package, dependency checks
 - [x] 4.2 README, docs, site, and skill match behaviour
 
 ## 5. Verification

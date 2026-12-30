@@ -31,5 +31,19 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install sshd
+        run: sudo apt-get update && sudo apt-get install -y openssh-server
+
       - name: Run repository validation
+        env:
+          AGENT_SSH_REQUIRE_SSHD: "1"
         run: ./scripts/bootstrap-dev.sh
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
