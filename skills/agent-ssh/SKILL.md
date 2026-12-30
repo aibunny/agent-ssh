@@ -21,6 +21,10 @@ If `/opt/agent-ssh/agent-ssh` exists, the broker has its own account. Use `sudo 
 2. See what a server permits with `agent-ssh hosts show <server>`. In a rule, `[...]` lists the permitted flags, `-n=` takes a value, `*` is one word, and `...` repeats the last word.
 3. Run the command with `agent-ssh exec --server <server> --cmd "<command>"`. For a profile, use `--profile <name>` and one `--arg key=value` for each argument.
 
+To ask several servers the same thing, repeat `--server` or use `--group <group>`. If one server refuses, the command runs on none of them.
+
+To replace a file, use `agent-ssh write --server <server> --path <path> < <local-file>`. `hosts show` lists the permitted paths as `write <path>`. Send the whole file.
+
 You can join commands with `|`, `&&`, `||`, and `;`. Each part must match a rule. Variables, globs, substitution, and file redirection match no rule. Put such characters in single quotes if they are plain text.
 
 `agent-ssh` exits with the remote exit code. Exit code 1 with a line that starts with `error:` means that the broker refused the request or could not start it. Exit code 255 usually means that `ssh` could not connect. Exit code 124 with `[agent-ssh stopped waiting ...]` means a timeout, and the remote command may still be running.
@@ -28,9 +32,11 @@ You can join commands with `|`, `&&`, `||`, and `;`. Each part must match a rule
 ## If the command is refused
 
 - "no rule covers" means the command is not permitted. Use one of the permitted forms in the message, or tell the user what you need.
-- "approval is required" contains a request id. Tell the user the id and the command. Wait until the user says it is approved, then send exactly the same command.
+- "approval is required" contains a request id. Tell the user the id and the command. Then send exactly the same command with `--wait 10m`, which runs it as soon as the user approves. Or wait until the user says it is approved.
+- "the operator declined" means no. Do not ask again unless the user tells you to.
+- "the operator paused agent-ssh" means that nothing can run. Stop and tell the user.
 
-Never run `agent-ssh approval`, and never edit the config, keys, or data of the broker. Approving is the user's decision.
+Never run `agent-ssh approval`, `pause`, or `resume`, and never edit the config, keys, or data of the broker. Approving is the user's decision.
 
 ## Run several commands
 

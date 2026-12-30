@@ -75,7 +75,7 @@ fn run(name: &str, mut command: Command) -> Result<(), BrokerError> {
         reason,
     };
     let program = command.get_program().to_string_lossy().into_owned();
-    let output = run_captured(&mut command, SIGNING_TIMEOUT)
+    let output = run_captured(&mut command, None, SIGNING_TIMEOUT)
         .map_err(|error| failed(format!("could not run {program}: {error}")))?;
     if output.exit_code != 0 {
         return Err(failed(format!("{program}: {}", output.stderr.trim())));

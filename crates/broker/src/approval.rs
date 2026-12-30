@@ -4,10 +4,13 @@
 //! grant's file uses it, so only one of several racing callers can succeed.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use agent_ssh_common::SessionMode;
@@ -20,13 +23,22 @@ use crate::{BrokerError, files};
 /// Stops a caller from flooding the operator or the disk.
 const MAX_PENDING_REQUESTS: usize = 100;
 const REQUEST_TTL_SECONDS: i64 = 24 * 60 * 60;
+/// Extension of a declined request's file.
+const DECLINED: &str = "declined";
+/// Longer than any request can wait.
+const DECLINED_FOR: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+const ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What a request asks for and a grant permits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalScope {
-    /// One execution of a named profile.
-    Profile(String),
+    /// One execution of a named profile. A request names the arguments; a grant
+    /// without them permits any.
+    Profile {
+        name: String,
+        args: Option<BTreeMap<String, String>>,
+    },
     /// Opening one session in the given mode.
     Session(SessionMode),
     /// Every command the named set covers, until the grant expires.
@@ -39,12 +51,29 @@ impl ApprovalScope {
     fn is_single_use(&self) -> bool {
         !matches!(self, Self::Commands(_))
     }
+
+    /// Whether a grant with this scope permits `need`.
+    fn covers(&self, need: &Self) -> bool {
+        match (self, need) {
+            (Self::Profile { name, args: None }, Self::Profile { name: needed, .. }) => {
+                name == needed
+            }
+            _ => self == need,
+        }
+    }
 }
 
 impl fmt::Display for ApprovalScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Profile(name) => write!(f, "profile '{name}'"),
+            Self::Profile { name, args } => {
+                write!(f, "profile '{name}'")?;
+                for (index, (name, value)) in args.iter().flatten().enumerate() {
+                    let separator = if index == 0 { " with" } else { "," };
+                    write!(f, "{separator} {name}={}", printable(value))?;
+                }
+                Ok(())
+            }
             Self::Session(mode) => write!(f, "opening one {mode} session"),
             Self::Commands(name) => write!(f, "command set '{name}'"),
             Self::Command(command) => write!(f, "command: {}", printable(command)),
@@ -80,6 +109,9 @@ pub struct ApprovalRequest {
     pub id: String,
     pub server: String,
     pub scope: ApprovalScope,
+    /// The command that led to the request.
+    #[serde(default)]
+    pub command: Option<String>,
     pub actor: String,
     pub requested_at_unix: i64,
 }
@@ -87,6 +119,7 @@ pub struct ApprovalRequest {
 pub(crate) struct ApprovalStore {
     grants: PathBuf,
     requests: PathBuf,
+    command: Option<String>,
 }
 
 impl ApprovalStore {
@@ -94,6 +127,31 @@ impl ApprovalStore {
         Self {
             grants: data_dir.join("approvals"),
             requests: data_dir.join("requests"),
+            command: None,
+        }
+    }
+
+    /// Show `command` to the operator in any request this store records.
+    pub fn for_command(mut self, command: &str) -> Self {
+        self.command = Some(command.to_string());
+        self
+    }
+
+    /// Wait until a request is gone. `false` if the operator declined it, and `None`
+    /// if nobody answered in time. After `true`, another caller may still have used
+    /// the approval first.
+    pub fn wait(&self, id: &str, stop: impl Fn() -> bool, deadline: Instant) -> Option<bool> {
+        let declined = self.requests.join(id).with_extension(DECLINED);
+        loop {
+            // Declining renames the file, so look for the new name last.
+            let gone = !self.requests().iter().any(|(_, request)| request.id == id);
+            if gone {
+                return Some(!declined.exists());
+            }
+            if stop() || Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(ANSWER_POLL_INTERVAL);
         }
     }
 
@@ -114,7 +172,7 @@ impl ApprovalStore {
         self.grants();
         write(&self.grants, &grant.id, &grant)?;
         for (path, request) in read_all::<ApprovalRequest>(&self.requests) {
-            if grant.scope == request.scope && grant.servers.contains(&request.server) {
+            if grant.scope.covers(&request.scope) && grant.servers.contains(&request.server) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -134,7 +192,15 @@ impl ApprovalStore {
         })
     }
 
-    /// Delete a grant or a pending request.
+    /// Make a used grant available again, because nothing ran under it.
+    pub fn restore(&self, grant: &ApprovalGrant) {
+        if grant.scope.is_single_use() {
+            // If this fails, the operator has to approve again.
+            let _ = write(&self.grants, &grant.id, grant);
+        }
+    }
+
+    /// Delete a grant, or decline a pending request.
     pub fn revoke(&self, id: &str) -> Result<String, BrokerError> {
         let grants = (self.grants().into_iter())
             .map(|(path, grant)| (path, grant.id, grant.scope, grant.servers.join(", ")));
@@ -145,8 +211,26 @@ impl ApprovalStore {
                 .chain(requests)
                 .find(|(_, found, ..)| found == id)
                 .ok_or_else(|| BrokerError::ApprovalNotFound { id: id.to_string() })?;
-        fs::remove_file(&path).map_err(|source| BrokerError::StateIo { path, source })?;
+        let removed = if path.starts_with(&self.requests) {
+            self.forget_declined();
+            fs::rename(&path, path.with_extension(DECLINED))
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.map_err(|source| BrokerError::StateIo { path, source })?;
         Ok(format!("{scope} on {servers}"))
+    }
+
+    /// Declined requests stay for a while, so that waiting callers can see the answer.
+    fn forget_declined(&self) {
+        let entries = fs::read_dir(&self.requests).into_iter().flatten().flatten();
+        for path in entries.map(|entry| entry.path()) {
+            let is_declined = path.extension().is_some_and(|end| end == DECLINED);
+            let age = || path.metadata().ok()?.modified().ok()?.elapsed().ok();
+            if is_declined && age().is_some_and(|age| age > DECLINED_FOR) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     fn find(
@@ -157,7 +241,7 @@ impl ApprovalStore {
     ) -> Vec<(PathBuf, ApprovalGrant)> {
         let mut grants = self.grants();
         grants.retain(|(_, grant)| {
-            grant.scope == *scope
+            grant.scope.covers(scope)
                 && grant.servers.iter().any(|granted| granted == server)
                 && id.is_none_or(|id| id == grant.id)
         });
@@ -256,6 +340,7 @@ impl ApprovalStore {
             id: new_id(),
             server: server.to_string(),
             scope: scope.clone(),
+            command: self.command.clone(),
             actor: actor.to_string(),
             requested_at_unix: now(),
         };
@@ -316,7 +401,10 @@ mod tests {
     }
 
     fn logs() -> ApprovalScope {
-        ApprovalScope::Profile("logs".to_string())
+        ApprovalScope::Profile {
+            name: "logs".to_string(),
+            args: None,
+        }
     }
 
     fn prod() -> Vec<String> {
@@ -373,6 +461,62 @@ mod tests {
             });
             assert_eq!(used, 1);
         }
+    }
+
+    #[test]
+    fn approved_profile_request_covers_only_its_arguments() {
+        let (_dir, store) = store();
+        let with = |service: &str| ApprovalScope::Profile {
+            name: "logs".to_string(),
+            args: Some(BTreeMap::from([(
+                "service".to_string(),
+                service.to_string(),
+            )])),
+        };
+        store.grant(prod(), with("web"), None, 60).expect("grant");
+        store
+            .consume("a", None, "prod", &with("db"))
+            .expect_err("other arguments");
+        store
+            .consume("a", None, "prod", &with("web"))
+            .expect("same");
+
+        store.grant(prod(), logs(), None, 60).expect("grant");
+        store.consume("a", None, "prod", &with("db")).expect("any");
+        assert_eq!(with("db").to_string(), "profile 'logs' with service=db");
+    }
+
+    #[test]
+    fn waiting_ends_when_the_operator_answers() {
+        let (_dir, store) = store();
+        let ask = || match store.check("a", None, "prod", &logs()) {
+            Err(BrokerError::ApprovalRequired {
+                request: Some(id), ..
+            }) => id,
+            other => panic!("{other:?}"),
+        };
+        let wait = |id: &str, millis| {
+            let deadline = Instant::now() + Duration::from_millis(millis);
+            store.wait(id, || false, deadline)
+        };
+        let id = ask();
+        assert_eq!(wait(&id, 0), None);
+        store.revoke(&id).expect("decline");
+        assert_eq!(wait(&id, 0), Some(false));
+
+        let id = ask();
+        let answer = thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait(&id, 10_000));
+            store.grant(prod(), logs(), None, 60).expect("grant");
+            waiting.join().expect("wait")
+        });
+        assert_eq!(answer, Some(true));
+        // Another caller used the approval first. That is not a refusal.
+        let grant = store.consume("a", None, "prod", &logs()).expect("use");
+        assert_eq!(wait(&id, 0), Some(true));
+
+        store.restore(&grant);
+        store.consume("a", None, "prod", &logs()).expect("restored");
     }
 
     #[test]

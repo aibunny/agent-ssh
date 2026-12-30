@@ -38,6 +38,10 @@ The second column holds only if the agent's user has no other way to become root
 | The agent hides a second command in the first | The broker splits the text into words, refuses what a shell would expand or redirect, and sends its own quoted copy. |
 | The agent invents an approval | Only an approval that the operator granted counts. It must match the server and the request, and it expires. |
 | The agent changes a command after you approved it | An approval for one command covers that exact text. |
+| The agent asks for one thing and runs another | An approval for a profile request covers only its arguments. A request shows the command that led to it. |
+| The agent writes where it should not | A write needs a rule for its path, and the broker refuses symlinks. |
+| One mistake reaches every server | A run on several servers starts only if all of them permit it. A command that needs approval stops at the first server where it fails. |
+| Something goes wrong and you do not know what yet | `agent-ssh pause` refuses all work and closes all sessions. |
 | The agent floods you with requests | Identical requests are stored once, and at most 100 can wait. |
 | A request contains characters that hide its meaning | `approval list` and `audit` print hidden characters as escape codes. |
 | A certificate leaks | It works for one remote user and expires after `cert_ttl_seconds`. A `local-ca` certificate permits no forwarding and no terminal. |
@@ -48,6 +52,8 @@ The second column holds only if the agent's user has no other way to become root
 ## What the broker does not protect against
 
 - **A permitted program that does more than you expect.** The broker checks only the words of a command. The remote `PATH` chooses the program, and a symlink can lead a permitted path elsewhere. Give the remote account only the permissions the work needs.
+- **A written file that something runs.** If you permit writes to a script, a cron file, or a shell profile, the agent can run any command through it.
+- **A directory that changes during a write.** The broker checks for symlinks just before it writes. Another user who can change the parent directories could still redirect the write in that moment.
 - **An unrestricted session.** It runs any command the remote account can run until it closes.
 - **Output.** The agent sees everything a permitted command prints, including secrets in a log file. That text can also contain instructions meant for the agent.
 - **Secrets in commands.** The audit log stores commands and profile arguments as plain text.

@@ -123,6 +123,18 @@ Apr 12 10:00:02 staging api[1234]: listening on :8080
                 same rules apply to each command.
               </p>
             </div>
+            <div>
+              <p>
+                One command can run on a whole group of servers. If one server
+                refuses it, it runs on none of them.
+              </p>
+            </div>
+            <div>
+              <p>
+                <code>agent-ssh pause</code> refuses all work and closes all
+                sessions until you resume.
+              </p>
+            </div>
           </div>
         </section>
 
@@ -137,7 +149,7 @@ Apr 12 10:00:02 staging api[1234]: listening on :8080
               <span class="step-index">01</span>
               <div>
                 <h3>List what you permit</h3>
-                <p>Write servers and command rules in <code>agent-ssh.toml</code>. <code>agent-ssh init</code> creates a starter file.</p>
+                <p>Write servers and command rules in <code>agent-ssh.toml</code>. <code>agent-ssh init --from-ssh-config</code> creates it from the hosts you already have.</p>
               </div>
               <pre><code>[commands.diagnose]
 rules = ["uptime", "df [-h]"]
@@ -175,11 +187,10 @@ agent-ssh hosts show my-server</code></pre>
               <span class="step-index">04</span>
               <div>
                 <h3>Approve the rest</h3>
-                <p>Other commands are refused with a request id. Approve the id, and the agent repeats the command.</p>
+                <p>Other commands wait for you. <code>approval watch</code> asks you about each one, and the agent continues when you approve.</p>
               </div>
-              <pre><code>agent-ssh approval list
-agent-ssh approval grant --request &lt;id&gt;
-agent-ssh audit</code></pre>
+              <pre><code>agent-ssh approval watch
+agent-ssh audit --follow</code></pre>
             </article>
           </div>
         </section>
@@ -187,7 +198,7 @@ agent-ssh audit</code></pre>
         <section class="section install-section" id="install">
           <div class="section-intro">
             <p class="eyebrow">install</p>
-            <h2>Install agent-ssh 0.3.</h2>
+            <h2>Install agent-ssh.</h2>
           </div>
 
           <div class="install-columns">
@@ -246,7 +257,8 @@ wsl</code></pre>
               <span class="skill-label">mcp tools</span>
               <p>list_hosts</p>
               <p>describe_server</p>
-              <p>run</p>
+              <p>run, job_result</p>
+              <p>write_file</p>
               <p>open_session, close_session</p>
               <p>list_sessions</p>
             </div>
@@ -264,7 +276,7 @@ wsl</code></pre>
               <p>
                 By default the broker runs as your own user. An agent that runs
                 as you can then read its keys, approve its own requests, and edit
-                its log. <code>scripts/setup-isolation.sh</code> gives the broker
+                its log. <code>agent-ssh setup</code> gives the broker
                 a separate account and closes those gaps.
               </p>
               <ul class="security-list">
@@ -277,13 +289,13 @@ wsl</code></pre>
             </div>
 
             <pre><code># set up the account
-sudo scripts/setup-isolation.sh &lt;agent-user&gt; "$(command -v agent-ssh)"
+sudo "$(command -v agent-ssh)" setup &lt;agent-user&gt;
 
 # the agent runs
 sudo -n -u agent-ssh /opt/agent-ssh/agent-ssh hosts list
 
 # you run
-sudo /opt/agent-ssh/agent-ssh approval list
+sudo /opt/agent-ssh/agent-ssh approval watch
 sudo /opt/agent-ssh/agent-ssh audit</code></pre>
           </div>
         </section>

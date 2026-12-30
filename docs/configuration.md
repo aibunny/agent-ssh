@@ -23,7 +23,7 @@ Relative paths in the config start from the directory of the config file. `~` is
 | `cert_ttl_seconds` | `120` | How long a certificate is valid, from 1 to 3600. |
 | `command_timeout_seconds` | `300` | How long the broker waits for a command, from 1 to 3600. After that it returns exit code 124 and the output so far. The remote command may keep running until it next writes output. |
 
-The broker keeps at most 1 MiB of standard output and 1 MiB of standard error for each command.
+The broker keeps at most 1 MiB of standard output and 1 MiB of standard error for each command. Of longer output it keeps the start and the end. Over MCP, one result has at most 40 KiB of output.
 
 ## `[servers.<alias>]` and `[groups.<name>]`
 
@@ -85,7 +85,7 @@ To pin a host key, run `ssh-keyscan -t ed25519 <host>` and copy the last two fie
 
 ## `[commands.<name>]`: command rules
 
-A command set has a list of `rules` and an optional `description`. A rule describes one permitted command form, in this order: fixed words, flags in `[...]`, then operands.
+A command set has a list of `rules`, a list of [`write` paths](#file-writes), or both, and an optional `description`. A rule describes one permitted command form, in this order: fixed words, flags in `[...]`, then operands.
 
 ```text
 tail [-n= -f] /var/log/* ...
@@ -113,7 +113,7 @@ The broker splits a command into words as a shell does, checks the words, and se
 
 If `ask_unlisted = true`, you can still approve a one-line command that matches no rule, including one that uses variables or redirections. The broker then sends the text exactly as you approved it.
 
-A rule for a shell, an interpreter, or a wrapper such as `bash`, `python3`, `env`, or `xargs` fails validation if it contains a bare `*` or a flag with a free value. This check catches mistakes. It cannot know every program that runs its arguments.
+A rule for a shell, an interpreter, or a wrapper such as `bash`, `python3.12`, `env`, `xargs`, or `docker exec <container>` fails validation if it contains a bare `*` or a flag with a free value. This check catches mistakes. It cannot know every program that runs its arguments.
 
 When you write rules:
 
@@ -121,6 +121,26 @@ When you write rules:
 - Leave out flags that write or run something. The rule `find [-name=] /srv/* ...` refuses `find /srv/app -delete`, because `-delete` is not listed.
 - For `sudo`, include `-n`, because nobody can type a password.
 - Remember that the rule matches a program's name. The remote `PATH` chooses the program, and a path prefix does not stop symlinks. The permissions of the remote account are the last limit.
+
+### File writes
+
+`write` lists paths of files that a caller may create or replace:
+
+```toml
+[commands.deploy-config]
+rules = ["sudo -n systemctl reload nginx"]
+write = ["/srv/app/app.conf", "/srv/app/conf.d/*"]
+```
+
+- `/srv/app/conf.d/*` permits every path that starts with `/srv/app/conf.d/`, in subdirectories too. `*` can only end a path.
+- The approval rules are the same as for commands: free in `allow_commands`, on approval in `ask_commands`.
+- `ask_unlisted` does not apply. A path that no set lists is always refused.
+- The directory must exist, and neither it nor the file may be a symlink or be reached through one.
+- An existing file keeps its mode, and its owner if the remote account may set it. A new file gets the account's default mode.
+- A file has at most 1 MiB.
+- The new file is complete before it replaces the old one, so the account needs write access to the directory.
+
+Do not permit paths that the remote account runs, such as `~/.ssh/`, `~/.bashrc`, cron directories, or scripts that a permitted command starts. Writing there permits any command.
 
 To test a rule without connecting, run `agent-ssh run --server <alias> --cmd "<command>"`. The output names the set that permits the command.
 
@@ -245,10 +265,14 @@ The broker reads the variable from its environment, then from `.env` next to the
 
 | Flags | What it permits |
 |---|---|
-| `--request <id>` | What the caller asked for. |
+| `--request <id>` | What the caller asked for. For a profile, one run with the same arguments. |
 | `--server <alias>` or `--group <name>`, with `--commands <set>` | Every command in the set, until the approval expires. |
-| `--server <alias> --profile <name>` | One run of the profile. |
+| `--server <alias> --profile <name>` | One run of the profile, with any arguments. |
 | `--server <alias> --session restricted` or `unrestricted` | Opening one session. |
+
+`agent-ssh approval watch` shows requests as they arrive and asks you about each one. Equal requests from one caller on several servers are one question. Its `--ttl` applies to every approval you give there.
+
+A caller can wait for the answer: `--wait 10m` on `exec`, `write`, `session open`, and `session exec`, or `wait_seconds` over MCP. If you decline, the caller is told so.
 
 - `--ttl` accepts values such as `30m` or `4h`. The default is `15m` and the maximum is `8h`.
 - `--note` stores your own reference in the approval and the audit log.

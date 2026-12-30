@@ -1,6 +1,10 @@
 //! Policy: decides whether a request may run, then runs it.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use agent_ssh_common::{
     AuditAction, AuditEvent, AuditOutcome, AuthMethod, Config, ProfileName, ServerConfig,
@@ -12,21 +16,28 @@ use crate::{
     ApprovalGrant, ApprovalRequest, ApprovalScope, AuditLogger, BrokerError,
     approval::ApprovalStore,
     audit::{AuditContext, new_audit_event},
-    command::{CommandLine, CommandRule, permitted},
+    command::{CommandLine, CommandRule, Pattern, permitted},
     executor::{self, CommandOutput, Connection},
     render::CompiledProfile,
+    write::{FileWrite, MAX_CONTENT_BYTES},
 };
 
 const MAX_COMMAND_LEN: usize = 4096;
 /// Longest time a grant may last: about one working day.
-const MAX_APPROVAL_TTL_SECONDS: u32 = 8 * 60 * 60;
+pub const MAX_APPROVAL_TTL_SECONDS: u32 = 8 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct Broker {
     pub(crate) config: Config,
     compiled_profiles: BTreeMap<ProfileName, CompiledProfile>,
-    command_sets: BTreeMap<String, Vec<CommandRule>>,
+    command_sets: BTreeMap<String, CommandSet>,
     secret_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CommandSet {
+    rules: Vec<CommandRule>,
+    write: Vec<Pattern>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +67,8 @@ pub struct CommandSetSummary {
     pub description: Option<String>,
     pub requires_approval: bool,
     pub rules: Vec<String>,
+    /// Paths of files that a caller may replace.
+    pub write: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +97,11 @@ pub enum Action {
         args: BTreeMap<String, String>,
     },
     Command(String),
+    /// Replace one file.
+    Write {
+        path: String,
+        content: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +136,11 @@ pub struct RunPlan {
     needs: Vec<ApprovalScope>,
     #[serde(skip)]
     session: Option<SessionRecord>,
+    #[serde(skip)]
+    write: Option<FileWrite>,
+    /// Approvals already used for this plan.
+    #[serde(skip)]
+    claimed: Option<Vec<ApprovalGrant>>,
 }
 
 #[derive(Debug)]
@@ -130,6 +153,7 @@ struct Authorization {
     command: String,
     needs: Vec<ApprovalScope>,
     reason: String,
+    write: Option<FileWrite>,
 }
 
 impl Broker {
@@ -155,7 +179,18 @@ impl Broker {
                     reason,
                 })
             });
-            command_sets.insert(name.clone(), rules.collect::<Result<Vec<_>, _>>()?);
+            let write = set.write.iter().map(|path| {
+                Pattern::parse_path(path).map_err(|reason| BrokerError::InvalidCommandRule {
+                    set: name.clone(),
+                    rule: path.clone(),
+                    reason,
+                })
+            });
+            let set = CommandSet {
+                rules: rules.collect::<Result<_, _>>()?,
+                write: write.collect::<Result<_, _>>()?,
+            };
+            command_sets.insert(name.clone(), set);
         }
 
         Ok(Self {
@@ -293,7 +328,7 @@ impl Broker {
         for alias in servers {
             let server = self.server(alias)?;
             let usable = match scope {
-                ApprovalScope::Profile(name) => {
+                ApprovalScope::Profile { name, .. } => {
                     server.allowed_profiles.iter().any(|p| p.as_str() == name)
                 }
                 ApprovalScope::Session(SessionMode::Restricted) => true,
@@ -331,6 +366,32 @@ impl Broker {
                 message,
                 context,
             ),
+        }
+    }
+
+    /// Wait for the operator to answer the request in `error`. After `Ok`, plan again.
+    /// An unanswered request returns `error` itself.
+    pub fn wait_for_answer(
+        &self,
+        error: BrokerError,
+        stop: impl Fn() -> bool,
+        deadline: Instant,
+    ) -> Result<(), BrokerError> {
+        let BrokerError::ApprovalRequired {
+            server,
+            scope,
+            request: Some(id),
+        } = &error
+        else {
+            return Err(error);
+        };
+        match self.approvals().wait(id, stop, deadline) {
+            Some(true) => Ok(()),
+            Some(false) => Err(BrokerError::ApprovalDeclined {
+                server: server.clone(),
+                scope: scope.clone(),
+            }),
+            None => Err(error),
         }
     }
 
@@ -410,6 +471,9 @@ impl Broker {
                 rules: (self.rules(name).iter())
                     .map(|rule| rule.source().to_string())
                     .collect(),
+                write: (self.config.commands.get(name))
+                    .map(|set| set.write.clone())
+                    .unwrap_or_default(),
             })
             .collect()
     }
@@ -461,6 +525,12 @@ impl Broker {
         context.rendered_command = match (&result, &request.action) {
             (Ok(plan), _) => Some(plan.rendered_command.clone()),
             (Err(_), Action::Command(text)) => Some(text.chars().take(MAX_COMMAND_LEN).collect()),
+            (Err(_), Action::Write { path, .. }) => Some(
+                format!("write {path}")
+                    .chars()
+                    .take(MAX_COMMAND_LEN)
+                    .collect(),
+            ),
             (Err(_), Action::Profile { .. }) => None,
         };
         context.requires_approval = match &result {
@@ -493,10 +563,12 @@ impl Broker {
             (Target::Server(name) | Target::Session(name), None) => name,
         };
         let server = self.server(alias)?;
+        self.require_running()?;
         let Authorization {
             command,
             needs,
             reason,
+            write,
         } = match &request.action {
             Action::Profile { name, args } => {
                 self.authorize_profile(alias, server, name, args, session.as_ref())?
@@ -504,11 +576,15 @@ impl Broker {
             Action::Command(text) => {
                 self.authorize_command(alias, server, text, session.as_ref())?
             }
+            Action::Write { path, content } => {
+                self.authorize_write(alias, server, path, content, session.as_ref())?
+            }
         };
+        let store = self.approvals().for_command(&command);
         let approvals = (needs.iter())
             .zip(self.approval_ids(request, alias, &needs))
             .map(|(scope, id)| {
-                let grant = (self.approvals()).check(&request.actor, id, alias, scope);
+                let grant = store.check(&request.actor, id, alias, scope);
                 grant.map(|grant| grant.id)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -523,7 +599,7 @@ impl Broker {
             auth_method: server.auth_method.label(),
             profile: match &request.action {
                 Action::Profile { name, .. } => Some(name.clone()),
-                Action::Command(_) => None,
+                Action::Command(_) | Action::Write { .. } => None,
             },
             rendered_command: command,
             reason,
@@ -532,6 +608,8 @@ impl Broker {
             session_id: session.as_ref().map(|session| session.id.clone()),
             needs,
             session,
+            write,
+            claimed: None,
         })
     }
 
@@ -560,10 +638,14 @@ impl Broker {
         let protected = profile.requires_approval || is_protected(server, session);
         Ok(Authorization {
             command: compiled.render(name, args)?,
-            needs: (protected.then(|| ApprovalScope::Profile(name.to_string())))
-                .into_iter()
-                .collect(),
+            needs: (protected.then(|| ApprovalScope::Profile {
+                name: name.to_string(),
+                args: Some(args.clone()),
+            }))
+            .into_iter()
+            .collect(),
             reason: format!("permitted by profile '{name}'"),
+            write: None,
         })
     }
 
@@ -596,6 +678,7 @@ impl Broker {
                 command: text.to_string(),
                 needs: Vec::new(),
                 reason: "permitted by an unrestricted session".to_string(),
+                write: None,
             });
         }
         match self.match_command_sets(alias, server, text, session) {
@@ -604,6 +687,7 @@ impl Broker {
                 command: text.to_string(),
                 needs: vec![ApprovalScope::Command(text.to_string())],
                 reason: "the operator approved this exact command".to_string(),
+                write: None,
             }),
             Err(reason) => Err(refuse(reason)),
         }
@@ -619,31 +703,19 @@ impl Broker {
         session: Option<&SessionRecord>,
     ) -> Result<Authorization, String> {
         let line = CommandLine::parse(text)?;
-        let store = self.approvals();
         let protected = is_protected(server, session);
         let mut commands = Vec::new();
         let mut needs = Vec::new();
         let mut used = Vec::new();
         for words in line.commands() {
-            let matching = |sets: &[String]| -> Vec<(String, Vec<String>)> {
-                sets.iter()
-                    .filter_map(|set| Some((set.clone(), permitted(self.rules(set), &words)?)))
-                    .collect()
-            };
-            let asks = matching(&server.ask_commands);
-            let allows = matching(&server.allow_commands);
-            let ask = !asks.is_empty() || protected;
-            let candidates = if asks.is_empty() { allows } else { asks };
-            let is_granted = |set: &str| {
-                store.is_granted(None, alias, &ApprovalScope::Commands(set.to_string()))
-            };
-            let (set, words) = (candidates.iter())
-                .find(|(set, _)| ask && is_granted(set))
-                .or(candidates.first())
-                .cloned()
+            let (set, words, need) = self
+                .choose_set(alias, server, protected, |set| {
+                    permitted(self.rules(set), &words)
+                })
                 .ok_or_else(|| self.explain_refusal(server, &words))?;
-            let scope = ApprovalScope::Commands(set.clone());
-            if ask && !needs.contains(&scope) {
+            if let Some(scope) = need
+                && !needs.contains(&scope)
+            {
                 needs.push(scope);
             }
             if !used.contains(&set) {
@@ -655,7 +727,114 @@ impl Broker {
             command: line.render(&commands),
             needs,
             reason: format!("permitted by command set {}", used.join(", ")),
+            write: None,
         })
+    }
+
+    /// The command set that permits something, and the approval it needs. Prefers
+    /// a set that is already approved.
+    fn choose_set<T: Clone>(
+        &self,
+        alias: &str,
+        server: &ServerConfig,
+        protected: bool,
+        permits: impl Fn(&str) -> Option<T>,
+    ) -> Option<(String, T, Option<ApprovalScope>)> {
+        let matching = |sets: &[String]| -> Vec<(String, T)> {
+            sets.iter()
+                .filter_map(|set| Some((set.clone(), permits(set)?)))
+                .collect()
+        };
+        let asks = matching(&server.ask_commands);
+        let ask = !asks.is_empty() || protected;
+        let candidates = if asks.is_empty() {
+            matching(&server.allow_commands)
+        } else {
+            asks
+        };
+        let scope = |set: &str| ApprovalScope::Commands(set.to_string());
+        let store = self.approvals();
+        let (set, matched) = (candidates.iter())
+            .find(|(set, _)| ask && store.is_granted(None, alias, &scope(set)))
+            .or(candidates.first())
+            .cloned()?;
+        let need = ask.then(|| scope(&set));
+        Some((set, matched, need))
+    }
+
+    fn authorize_write(
+        &self,
+        alias: &str,
+        server: &ServerConfig,
+        path: &str,
+        content: &[u8],
+        session: Option<&SessionRecord>,
+    ) -> Result<Authorization, BrokerError> {
+        let refuse = |reason: String| BrokerError::CommandNotAllowed {
+            server: alias.to_string(),
+            reason,
+        };
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(refuse(format!(
+                "a file may have at most {MAX_CONTENT_BYTES} bytes"
+            )));
+        }
+        // The remote script also refuses symlinks, which cannot be seen from here.
+        if !path.starts_with('/')
+            || path.len() > MAX_COMMAND_LEN
+            || path.contains(char::is_control)
+            || path
+                .split('/')
+                .skip(1)
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(refuse(
+                "a file needs an absolute path without empty, '.' or '..' parts".to_string(),
+            ));
+        }
+        let write = FileWrite {
+            path: path.to_string(),
+            content: content.to_vec(),
+        };
+        let (needs, reason) =
+            if session.is_some_and(|session| session.mode == SessionMode::Unrestricted) {
+                require_unrestricted(alias, server)?;
+                (vec![], "permitted by an unrestricted session".to_string())
+            } else {
+                let protected = is_protected(server, session);
+                let permits = |set: &str| {
+                    let patterns = &self.command_sets.get(set)?.write;
+                    patterns.iter().any(|p| p.matches(path)).then_some(())
+                };
+                let (set, (), need) = self
+                    .choose_set(alias, server, protected, permits)
+                    .ok_or_else(|| self.explain_refused_write(server, path))
+                    .map_err(refuse)?;
+                let reason = format!("permitted by command set {set}");
+                (need.into_iter().collect(), reason)
+            };
+        Ok(Authorization {
+            command: write.describe(),
+            needs,
+            reason,
+            write: Some(write),
+        })
+    }
+
+    fn explain_refused_write(&self, server: &ServerConfig, path: &str) -> String {
+        let paths: Vec<_> = (server.allow_commands.iter().chain(&server.ask_commands))
+            .filter_map(|set| self.config.commands.get(set))
+            .flat_map(|set| &set.write)
+            .map(String::as_str)
+            .collect();
+        let permitted = match paths.as_slice() {
+            [] => "none".to_string(),
+            paths => paths.join("; "),
+        };
+        format!(
+            "no rule lets you write {}; permitted paths: {permitted}",
+            crate::printable(path)
+        )
     }
 
     /// Name the refused command and the permitted forms of the same program.
@@ -678,13 +857,13 @@ impl Broker {
     }
 
     fn rules(&self, set: &str) -> &[CommandRule] {
-        self.command_sets.get(set).map_or(&[], Vec::as_slice)
+        self.command_sets.get(set).map_or(&[], |set| &set.rules)
     }
 
     /// The SSH command a plan would run. Issues no credentials.
     pub fn describe(&self, plan: &RunPlan) -> String {
         self.server(&plan.server_alias)
-            .map(|server| executor::describe(server, &plan.rendered_command))
+            .map(|server| executor::describe(server, &plan.remote_command()))
             .unwrap_or_default()
     }
 
@@ -727,6 +906,7 @@ impl Broker {
     ) -> Result<CommandOutput, BrokerError> {
         let alias = plan.server_alias.as_str();
         let server = self.server(alias)?;
+        self.require_running()?;
         if let Some(session) = &plan.session {
             self.require_alive(session)?;
         }
@@ -735,21 +915,63 @@ impl Broker {
             Some(_) => None,
             None => Some(self.connect(alias)?),
         };
-        let ids = self.approval_ids(request, alias, &plan.needs);
-        for (scope, id) in plan.needs.iter().zip(ids) {
-            let grant = (self.approvals()).consume(&request.actor, id, alias, scope)?;
-            approvals.push(grant.id);
-        }
+        let grants = match &plan.claimed {
+            Some(grants) => grants.clone(),
+            None => self.use_approvals(request, plan)?,
+        };
+        approvals.extend(grants.into_iter().map(|grant| grant.id));
         let timeout = Duration::from_secs(self.config.broker.command_timeout_seconds);
+        let command = plan.remote_command();
+        let input = plan.write.as_ref().map(|write| write.content.as_slice());
         match (&plan.session, connection) {
             (Some(session), _) => {
-                executor::execute_in_session(session, &plan.rendered_command, timeout)
+                let output = executor::execute_in_session(session, &command, input, timeout)?;
+                // Pausing closes the connection, and `ssh` then exits with this code.
+                if output.exit_code == 255 {
+                    self.require_running()?;
+                }
+                Ok(output)
             }
             (None, Some(connection)) => {
-                executor::execute(&connection, server, &plan.rendered_command, timeout)
+                executor::execute(&connection, server, &command, input, timeout)
             }
             (None, None) => unreachable!("connected above"),
         }
+    }
+
+    /// Use the plan's approvals now, so that several plans start together or not at all.
+    pub fn claim(&self, request: &RunRequest, plan: &mut RunPlan) -> Result<(), BrokerError> {
+        plan.claimed = Some(self.use_approvals(request, plan)?);
+        Ok(())
+    }
+
+    /// Undo [`Self::claim`] for a plan that did not run.
+    pub fn release(&self, plan: &mut RunPlan) {
+        for grant in plan.claimed.take().into_iter().flatten() {
+            self.approvals().restore(&grant);
+        }
+    }
+
+    /// Use every approval that the plan needs, or none.
+    fn use_approvals(
+        &self,
+        request: &RunRequest,
+        plan: &RunPlan,
+    ) -> Result<Vec<ApprovalGrant>, BrokerError> {
+        let alias = plan.server_alias.as_str();
+        let ids = self.approval_ids(request, alias, &plan.needs);
+        let mut used = Vec::new();
+        for (scope, id) in plan.needs.iter().zip(ids) {
+            match (self.approvals()).consume(&request.actor, id, alias, scope) {
+                Ok(grant) => used.push(grant),
+                Err(error) => {
+                    used.iter()
+                        .for_each(|grant| self.approvals().restore(grant));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(used)
     }
 
     /// The caller's approval id for each scope. If the id fits some scopes, the
@@ -774,6 +996,15 @@ impl Broker {
         (server.auth_method == AuthMethod::Certificate)
             .then(|| self.config.signer_name(server).map(str::to_string))
             .flatten()
+    }
+}
+
+impl RunPlan {
+    fn remote_command(&self) -> String {
+        match &self.write {
+            Some(write) => write.remote_command(),
+            None => self.rendered_command.clone(),
+        }
     }
 }
 
@@ -820,7 +1051,7 @@ fn run_event(
 ) -> AuditEvent {
     let (profile, args) = match &request.action {
         Action::Profile { name, args } => (Some(name.clone()), args.clone()),
-        Action::Command(_) => (None, BTreeMap::new()),
+        Action::Command(_) | Action::Write { .. } => (None, BTreeMap::new()),
     };
     let (action, session_id) = match &request.target {
         Target::Server(_) => (action, None),
@@ -1126,7 +1357,14 @@ requires_approval = true
             60,
         );
         refused("web-1", ApprovalScope::Command("id".to_string()), 60);
-        refused("web-1", ApprovalScope::Profile("disk".to_string()), 60);
+        refused(
+            "web-1",
+            ApprovalScope::Profile {
+                name: "disk".to_string(),
+                args: None,
+            },
+            60,
+        );
         assert_eq!(broker.servers_in_group("web"), ["web-1", "web-2"]);
     }
 
@@ -1183,7 +1421,10 @@ requires_approval = true
         grant(
             &broker,
             &["staging-api"],
-            ApprovalScope::Profile("guarded".to_string()),
+            ApprovalScope::Profile {
+                name: "guarded".to_string(),
+                args: None,
+            },
         );
         broker.plan(&request).result.expect("granted");
     }
@@ -1239,7 +1480,10 @@ requires_approval = true
         request.approval = Some("CAB-9999".to_string());
         assert!(error(broker.plan(&request)).contains("approval is not valid"));
 
-        let scope = ApprovalScope::Profile("logs".to_string());
+        let scope = ApprovalScope::Profile {
+            name: "logs".to_string(),
+            args: None,
+        };
         request.approval = Some(grant(&broker, &["prod-web-1"], scope).id);
         assert!(
             broker

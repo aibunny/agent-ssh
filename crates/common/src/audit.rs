@@ -23,6 +23,10 @@ pub enum AuditAction {
     ApprovalGrant,
     /// The operator revoked an approval or declined a request.
     ApprovalRevoke,
+    /// The operator stopped all work.
+    Pause,
+    /// The operator allowed work again.
+    Resume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
