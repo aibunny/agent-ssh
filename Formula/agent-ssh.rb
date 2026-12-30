@@ -24,20 +24,20 @@ class AgentSsh < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-aarch64-apple-darwin.tar.gz"
-      sha256 "a1574f54b68acd3f58d6d445dc103e290aa624cbfab7e7e4aecbbf150492109d"
+      sha256 "3a0597a80b63c464cecec6cb3e1247f9b85ff6010491722968eb05b167f126b7"
     else
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-x86_64-apple-darwin.tar.gz"
-      sha256 "0472bcbb58c48130a95e6f92291e07bc77db67d1082e4a66c191ef386e1fa567"
+      sha256 "48f396534c7b609ba8c1f601f076b066addb64e6f204859411a223ca6a07079b"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "c3d366949b37314c091d670a8f6101b8f206c69d7bf91014d7d7072c79d21bf6"
+      sha256 "00b0fb527d964b29da78770ceb41eb250f4c15c579d478dec9dd535bfcb1d7e4"
     else
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "b627d46d320e9f4a620e9409b1e77c76ee60ab9c2571d8343790c16be7727058"
+      sha256 "1f5000e96ccfb05945fa42f366c5b8a4b87858fbf8d08b049c7dcdfbc8bef523"
     end
   end
 
@@ -65,7 +65,7 @@ class AgentSsh < Formula
       Quick start:
         agent-ssh init                     # create agent-ssh.toml
         agent-ssh config validate          # check config
-        agent-ssh exec --server my-server --profile disk
+        agent-ssh hosts list               # see what is configured
 
       Full documentation:
         #{homepage}#readme

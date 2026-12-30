@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>agent-ssh | Brokered SSH for Any AI Agent</title>
+    <title>agent-ssh | SSH broker for AI agents</title>
     <meta
       name="description"
-      content="Give any AI agent SSH access without giving it the SSH secret. agent-ssh brokers certificate or password-backed access, returns full command output, and keeps remote credentials out of the agent."
+      content="agent-ssh lets an AI agent run the SSH commands you permit. It checks each command against your rules, asks you to approve the rest, and records every request."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -24,7 +24,7 @@
       <header class="topbar">
         <a class="brand" href="#top">
           <span class="brand-mark">agent-ssh</span>
-          <span class="brand-sub">ssh access for agents, without leaking the secret</span>
+          <span class="brand-sub">ssh for agents, under your rules</span>
         </a>
         <nav class="nav" aria-label="Primary">
           <a href="#what">what</a>
@@ -39,21 +39,21 @@
       <main class="page" id="top">
         <section class="masthead">
           <div class="hero-copy">
-            <p class="eyebrow">brokered ssh for developers and ai agents</p>
-            <h1>Give agents server access without giving them credentials.</h1>
+            <p class="eyebrow">ssh broker for ai agents</p>
+            <h1>Let agents run only the SSH commands you permit.</h1>
             <p class="lead">
-              <code>agent-ssh</code> lets developers expose remote SSH actions to
-              any AI agent through one broker. The broker holds the real access
-              details, whether the server uses certificates or legacy password
-              compatibility, while the agent gets a named target, an approved
-              command surface, and the full response back.
+              You list servers and permitted commands in one TOML file. The
+              agent asks <code>agent-ssh</code> to run a command. The broker
+              checks it, connects with SSH, returns the output, and records the
+              request. Commands you did not list are refused or wait for your
+              approval.
             </p>
             <div class="hero-actions">
               <a class="button button-primary" href="#install">install</a>
               <a class="button" href="#flow">see the flow</a>
             </div>
             <p class="compat-line">
-              Works with any AI agent that can call a CLI or broker wrapper.
+              Works with any AI agent that supports MCP or can run a command.
             </p>
           </div>
 
@@ -61,7 +61,7 @@
             <div class="signal-flow" aria-hidden="true">
               <div class="signal-item">
                 <span class="signal-label">developer policy</span>
-                <strong>servers + profiles</strong>
+                <strong>servers + rules</strong>
               </div>
               <div class="signal-arrow"></div>
               <div class="signal-item signal-core">
@@ -71,7 +71,7 @@
               <div class="signal-arrow"></div>
               <div class="signal-item">
                 <span class="signal-label">target</span>
-                <strong>server action</strong>
+                <strong>your server</strong>
               </div>
             </div>
 
@@ -80,16 +80,15 @@
                 <span class="dot dot-danger"></span>
                 <span class="dot dot-warn"></span>
                 <span class="dot dot-ok"></span>
-                <span class="terminal-title">broker://prod-web-1</span>
+                <span class="terminal-title">my-server</span>
               </div>
-              <pre><code>$ agent-ssh exec --server staging-api --profile logs \
-  --arg service=api \
-  --arg "since=5 min ago"
+              <pre><code>$ agent-ssh exec --server my-server \
+  --cmd "journalctl -u api -n 2"
 
+--- agent-ssh: my-server journalctl -u api -n 2 ---
 Apr 12 10:00:01 staging systemd[1]: Started api.service.
 Apr 12 10:00:02 staging api[1234]: listening on :8080
-
-exit=0</code></pre>
+--- exit 0 ---</code></pre>
             </div>
           </div>
         </section>
@@ -97,31 +96,31 @@ exit=0</code></pre>
         <section class="section story-section" id="what">
           <div class="section-intro">
             <p class="eyebrow">what it does</p>
-            <h2>A safe handoff between your infra and the agent.</h2>
+            <h2>It checks every command before it runs.</h2>
           </div>
           <div class="story-grid">
             <div>
               <p>
-                Define friendly server aliases and approved profiles once.
-                Agents call the broker instead of raw <code>ssh</code>.
+                Give each server an alias and a list of permitted commands.
+                Agents call the broker instead of <code>ssh</code>.
               </p>
             </div>
             <div>
               <p>
-                Return <code>stdout</code>, <code>stderr</code>, and exit code so
-                the agent can actually reason about the result.
+                The agent gets <code>stdout</code>, <code>stderr</code>, and
+                the exit code, as text or JSON.
               </p>
             </div>
             <div>
               <p>
-                Keep certificate details, private keys, and password references
-                out of the agent. The broker owns the sensitive path.
+                A command outside your rules can wait for your approval. You
+                approve one command, or a set of commands for up to 8 hours.
               </p>
             </div>
             <div>
               <p>
-                Reuse one broker-held SSH connection for multi-step work when
-                unrestricted sessions are explicitly allowed.
+                A session runs several commands over one SSH connection. The
+                same rules apply to each command.
               </p>
             </div>
           </div>
@@ -130,51 +129,57 @@ exit=0</code></pre>
         <section class="section flow-section" id="flow">
           <div class="section-intro">
             <p class="eyebrow">how it works</p>
-            <h2>Four moves from config to action.</h2>
+            <h2>Four steps from config to command.</h2>
           </div>
 
           <div class="flow-list">
             <article class="flow-step">
               <span class="step-index">01</span>
               <div>
-                <h3>Define the surface</h3>
-                <p>Map aliases, auth mode, and allowed profiles in <code>agent-ssh.toml</code>.</p>
+                <h3>List what you permit</h3>
+                <p>Write servers and command rules in <code>agent-ssh.toml</code>. <code>agent-ssh init</code> creates a starter file.</p>
               </div>
-              <pre><code>[servers.prod-web-1]
-host = "10.0.10.21"
+              <pre><code>[commands.diagnose]
+rules = ["uptime", "df [-h]"]
+
+[servers.my-server]
+host = "10.0.1.10"
 user = "deploy"
-allowed_profiles = ["logs", "disk"]</code></pre>
+environment = "staging"
+auth_method = "key"
+allow_commands = ["diagnose"]
+ask_unlisted = true</code></pre>
             </article>
 
             <article class="flow-step">
               <span class="step-index">02</span>
               <div>
-                <h3>Discover what the agent can use</h3>
-                <p>Validate config, list hosts, and list profiles before running anything risky.</p>
+                <h3>See what the server permits</h3>
+                <p>Check the config, list the servers, and show the rules of one server.</p>
               </div>
               <pre><code>agent-ssh config validate
 agent-ssh hosts list
-agent-ssh profiles list --server prod-web-1</code></pre>
+agent-ssh hosts show my-server</code></pre>
             </article>
 
             <article class="flow-step">
               <span class="step-index">03</span>
               <div>
-                <h3>Prefer approved commands</h3>
-                <p>Default execution is profile-based, auditable, and easy to repeat.</p>
+                <h3>Run a command</h3>
+                <p>A permitted command runs at once. The exit code is the remote command's.</p>
               </div>
-              <pre><code>agent-ssh exec --server prod-web-1 --profile disk</code></pre>
+              <pre><code>agent-ssh exec --server my-server --cmd "df -h"</code></pre>
             </article>
 
             <article class="flow-step">
               <span class="step-index">04</span>
               <div>
-                <h3>Open raw command mode only when needed</h3>
-                <p>Use unrestricted sessions for multi-step investigation, then close them.</p>
+                <h3>Approve the rest</h3>
+                <p>Other commands are refused with a request id. Approve the id, and the agent repeats the command.</p>
               </div>
-              <pre><code>agent-ssh session open --server prod-web-1 --mode unrestricted --approval CAB-1234
-agent-ssh session exec --session &lt;id&gt; --cmd "uname -a"
-agent-ssh session close &lt;id&gt;</code></pre>
+              <pre><code>agent-ssh approval list
+agent-ssh approval grant --request &lt;id&gt;
+agent-ssh audit</code></pre>
             </article>
           </div>
         </section>
@@ -182,18 +187,19 @@ agent-ssh session close &lt;id&gt;</code></pre>
         <section class="section install-section" id="install">
           <div class="section-intro">
             <p class="eyebrow">install</p>
-            <h2>MacBook and Linux are native. Windows runs through WSL2.</h2>
+            <h2>This page describes 0.3.0. Build it from source.</h2>
           </div>
 
           <div class="install-columns">
             <div class="install-column">
-              <h3>MacBook</h3>
+              <h3>macOS and Linux</h3>
               <p>
-                macOS is a native path. Homebrew is the simplest setup on both
-                Apple Silicon and Intel MacBooks.
+                Version 0.3.0 is not released yet. You need Rust 1.90 or later
+                and an OpenSSH client.
               </p>
-              <pre><code>brew tap aibunny/agent-ssh https://github.com/aibunny/agent-ssh
-brew install agent-ssh
+              <pre><code>git clone https://github.com/aibunny/agent-ssh
+cd agent-ssh
+cargo install --locked --path crates/cli
 agent-ssh --version
 
 agent-ssh init
@@ -201,26 +207,22 @@ agent-ssh config validate</code></pre>
             </div>
 
             <div class="install-column">
-              <h3>Linux</h3>
-              <p>Use Homebrew on Linux, the release installer, Cargo, or the Debian package.</p>
+              <h3>Released version</h3>
+              <p>These commands install 0.2.0. Its config and commands differ from this page.</p>
               <pre><code>brew tap aibunny/agent-ssh https://github.com/aibunny/agent-ssh
 brew install agent-ssh
 
-curl -fsSL https://raw.githubusercontent.com/aibunny/agent-ssh/main/scripts/install.sh | sh
-
-cargo install --git https://github.com/aibunny/agent-ssh agent-ssh-cli</code></pre>
+curl -fsSL https://raw.githubusercontent.com/aibunny/agent-ssh/main/scripts/install.sh | sh</code></pre>
             </div>
 
             <div class="install-column">
               <h3>Windows</h3>
               <p>
-                The current release path is Windows Terminal + WSL2 + Ubuntu or
-                Debian. Native Windows binaries are not shipped by this repo today.
+                There is no native Windows version. Use WSL2, then follow the
+                Linux steps inside it.
               </p>
               <pre><code>wsl --install -d Ubuntu
-wsl
-curl -fsSL https://raw.githubusercontent.com/aibunny/agent-ssh/main/scripts/install.sh | sh
-agent-ssh --version</code></pre>
+wsl</code></pre>
             </div>
           </div>
         </section>
@@ -228,31 +230,31 @@ agent-ssh --version</code></pre>
         <section class="section agents-section" id="agents">
           <div class="section-intro">
             <p class="eyebrow">agent compatibility</p>
-            <h2>Use the CLI anywhere. Use the skill where Codex is available.</h2>
+            <h2>Connect over MCP, or use the CLI.</h2>
           </div>
 
           <div class="agents-layout">
             <div>
               <p>
-                The tool itself is agent-agnostic. If an AI agent can run a CLI
-                command or call a wrapper around <code>agent-ssh</code>, it can
-                use the brokered flow.
+                <code>agent-ssh mcp</code> serves the broker to any MCP client
+                over standard input and output. An agent that can run commands
+                can call the CLI instead.
               </p>
               <p>
-                This repo now also includes a reusable Codex skill at
+                For agents that use the CLI, the repository has a skill at
                 <a href="https://github.com/aibunny/agent-ssh/tree/main/skills/agent-ssh">skills/agent-ssh</a>
-                so Codex agents automatically prefer profiles, respect approval
-                gates, avoid secret leakage, and clean up unrestricted sessions.
+                that tells them how to find permitted commands, ask for
+                approval, and close sessions.
               </p>
             </div>
 
             <div class="skill-note">
-              <span class="skill-label">skill highlights</span>
-              <p>validate config</p>
-              <p>list aliases and profiles</p>
-              <p>prefer profile execution</p>
-              <p>use raw mode deliberately</p>
-              <p>never expose credentials</p>
+              <span class="skill-label">mcp tools</span>
+              <p>list_hosts</p>
+              <p>describe_server</p>
+              <p>run</p>
+              <p>open_session, close_session</p>
+              <p>list_sessions</p>
             </div>
           </div>
         </section>
@@ -260,40 +262,41 @@ agent-ssh --version</code></pre>
         <section class="section security-section" id="security">
           <div class="section-intro">
             <p class="eyebrow">security model</p>
-            <h2>The agent gets access to actions, not access to secrets.</h2>
+            <h2>Give the broker its own account.</h2>
           </div>
 
           <div class="security-layout">
             <div>
               <p>
-                The secure default is certificate-oriented. For older systems,
-                <code>legacy_password</code> exists as a compatibility lane, but
-                the password stays behind the broker as an opaque secret reference.
+                By default the broker runs as your own user. An agent that runs
+                as you can then read its keys, approve its own requests, and edit
+                its log. <code>scripts/setup-isolation.sh</code> gives the broker
+                a separate account and closes those gaps.
               </p>
               <ul class="security-list">
-                <li>exact server aliases</li>
-                <li>profile allowlists</li>
-                <li>approval references for protected runs</li>
-                <li>audit events for every broker decision</li>
-                <li>explicit opt-in for unrestricted sessions</li>
+                <li>every command in a pipeline must match a rule</li>
+                <li>an approval must match one that you granted</li>
+                <li>a new short-lived certificate for each connection, if you use a CA</li>
+                <li>each command is recorded before it runs</li>
+                <li>the remote account's own permissions are the last limit</li>
               </ul>
             </div>
 
-            <pre><code>[servers.prod-web-1]
-host = "10.0.10.21"
-user = "deploy"
-requires_approval = true
-allow_unrestricted_sessions = true
+            <pre><code># set up the account
+sudo scripts/setup-isolation.sh &lt;agent-user&gt; "$(command -v agent-ssh)"
 
-[servers.legacy-web]
-auth_method = "legacy_password"
-password_secret_ref_env_var = "AGENT_SSH_LEGACY_WEB_PASSWORD_REF"</code></pre>
+# the agent runs
+sudo -n -u agent-ssh /opt/agent-ssh/agent-ssh hosts list
+
+# you run
+sudo /opt/agent-ssh/agent-ssh approval list
+sudo /opt/agent-ssh/agent-ssh audit</code></pre>
           </div>
         </section>
       </main>
 
       <footer class="footer">
-        <p>brokered ssh for any ai agent</p>
+        <p>ssh broker for ai agents</p>
         <a href="https://github.com/aibunny/agent-ssh">github.com/aibunny/agent-ssh</a>
       </footer>
     </div>

@@ -21,6 +21,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Path dependencies between the unpublished workspace crates carry no version.
+allow-wildcard-paths = true
 
 [sources]
 unknown-git = "deny"

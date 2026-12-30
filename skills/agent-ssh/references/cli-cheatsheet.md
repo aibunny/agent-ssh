@@ -1,34 +1,44 @@
-# agent-ssh CLI Cheatsheet
+# agent-ssh CLI cheatsheet
 
-## Default flow
+If the broker has its own account, use `sudo -n -u agent-ssh /opt/agent-ssh/agent-ssh` instead of `agent-ssh`.
+
+## Look
 
 ```sh
 agent-ssh config validate
-agent-ssh hosts list
-agent-ssh profiles list --server <alias>
-agent-ssh exec --server <alias> --profile <name> [--arg key=value ...] [--approval CAB-1234]
+agent-ssh hosts list [--group <group>]
+agent-ssh hosts show <server>
+agent-ssh run --server <server> --cmd "<command>"      # check only, does not connect
 ```
 
-## Unrestricted session flow
-
-Use this only when profile execution is not enough, or the user explicitly wants arbitrary commands.
+## Run
 
 ```sh
-agent-ssh session open --server <alias> --mode unrestricted --approval CAB-1234
+agent-ssh exec --server <server> --cmd "<command>"
+agent-ssh exec --server <server> --profile <name> [--arg key=value ...]
+```
+
+## Share one connection
+
+```sh
+agent-ssh session open --server <server> [--ttl <seconds>] [--idle-timeout <seconds>]
 agent-ssh session exec --session <session-id> --cmd "<command>"
+agent-ssh session list
 agent-ssh session close <session-id>
 ```
 
-## Policy reminders
+## Options for every command
 
-- Prefer named profiles over raw commands.
-- Approval is required when the server or profile requires it.
-- `allow_unrestricted_sessions = true` matters only with `requires_approval = true`.
-- `legacy_password` is compatibility-only and should never expose the password to the agent.
-- Persistent unrestricted sessions are not supported for `legacy_password`.
+- `--json` prints one JSON document, including for errors. A missing approval has its id in `approval_request`.
+- `--actor <label>` names you in the audit log.
 
-## Install reminders
+## For the operator only
 
-- macOS: Homebrew is the simplest native setup on MacBook.
-- Linux: Homebrew on Linux, the installer script, Cargo, or Debian packages.
-- Windows: use WSL2 with Ubuntu or Debian for the current release workflow.
+Agents must not run these commands. If the broker has its own account, the operator runs them as `sudo /opt/agent-ssh/agent-ssh`.
+
+```sh
+agent-ssh approval list
+agent-ssh approval grant --request <id> [--ttl 4h] [--note <text>]
+agent-ssh approval revoke <id>
+agent-ssh audit [--outcome blocked] [--since 1h] [--follow]
+```

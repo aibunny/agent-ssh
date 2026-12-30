@@ -1,78 +1,123 @@
-use std::{collections::BTreeMap, path::Path};
+//! Policy: decides whether a request may run, then runs it.
+
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use agent_ssh_common::{
     AuditAction, AuditEvent, AuditOutcome, AuthMethod, Config, ProfileName, ServerConfig,
+    SessionMode, SessionRecord,
 };
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use uuid::Uuid;
+use serde::Serialize;
 
 use crate::{
-    AuditLogger, BrokerError,
-    executor::{self, CommandOutput},
+    ApprovalGrant, ApprovalRequest, ApprovalScope, AuditLogger, BrokerError,
+    approval::ApprovalStore,
+    audit::{AuditContext, new_audit_event},
+    command::{CommandLine, CommandRule, permitted},
+    executor::{self, CommandOutput, Connection},
     render::CompiledProfile,
 };
 
+const MAX_COMMAND_LEN: usize = 4096;
+/// Longest time a grant may last: about one working day.
+const MAX_APPROVAL_TTL_SECONDS: u32 = 8 * 60 * 60;
+
 #[derive(Debug, Clone)]
 pub struct Broker {
-    config: Config,
+    pub(crate) config: Config,
     compiled_profiles: BTreeMap<ProfileName, CompiledProfile>,
+    command_sets: BTreeMap<String, Vec<CommandRule>>,
     secret_env: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HostSummary {
     pub alias: String,
+    pub group: Option<String>,
     pub environment: String,
     pub user: String,
     pub requires_approval: bool,
 }
 
-#[derive(Debug, Clone)]
+/// Everything a caller may do on one server.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerDetails {
+    #[serde(flatten)]
+    pub host: HostSummary,
+    pub commands: Vec<CommandSetSummary>,
+    /// Whether the operator can approve single commands that no set covers.
+    pub ask_unlisted: bool,
+    pub allow_unrestricted_sessions: bool,
+    pub profiles: Vec<ProfileSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandSetSummary {
+    pub name: String,
+    pub description: Option<String>,
+    pub requires_approval: bool,
+    pub rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProfileSummary {
     pub name: String,
     pub description: Option<String>,
     pub requires_approval: bool,
+    /// Every placeholder the caller must supply, with its permitted values if limited.
+    pub args: BTreeMap<String, Vec<String>>,
+}
+
+/// Where to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A new connection to this server alias.
+    Server(String),
+    /// An open session, by id.
+    Session(String),
+}
+
+/// What to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Profile {
+        name: String,
+        args: BTreeMap<String, String>,
+    },
+    Command(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequest {
     pub actor: String,
-    pub server_alias: String,
-    pub profile: String,
-    pub args: BTreeMap<String, String>,
-    pub approval_reference: Option<String>,
+    pub target: Target,
+    pub action: Action,
+    /// Use this grant. Without it, the broker finds a matching one.
+    pub approval: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RunPlan {
     pub server_alias: String,
     pub host: String,
     pub port: u16,
     pub user: String,
     pub environment: String,
-    pub signer: String,
-    pub profile: String,
+    /// Set only when the server uses certificate auth.
+    pub signer: Option<String>,
+    /// How the broker authenticates. Safe to print or log.
+    pub auth_method: &'static str,
+    pub profile: Option<String>,
     pub rendered_command: String,
+    /// Why policy permits this command.
+    pub reason: String,
     pub requires_approval: bool,
-    pub approval_provided: bool,
-    pub execution_mode: ExecutionMode,
-    /// How the broker authenticates to the remote server.
-    pub auth_method: AuthMethod,
-}
-
-impl RunPlan {
-    /// Human-readable label for the auth method, safe to print or log.
-    pub fn auth_method_label(&self) -> String {
-        match &self.auth_method {
-            AuthMethod::Certificate => "certificate".to_string(),
-            AuthMethod::LegacyPassword => "legacy_password".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionMode {
-    PlanOnly,
+    /// Grants that cover this plan.
+    pub approvals: Vec<String>,
+    pub session_id: Option<String>,
+    #[serde(skip)]
+    needs: Vec<ApprovalScope>,
+    #[serde(skip)]
+    session: Option<SessionRecord>,
 }
 
 #[derive(Debug)]
@@ -81,21 +126,10 @@ pub struct AuditedOutcome<T> {
     pub audit_event: AuditEvent,
 }
 
-#[derive(Debug, Default)]
-struct AuditContext {
-    server_alias: Option<String>,
-    environment: Option<String>,
-    profile: Option<String>,
-    args: BTreeMap<String, String>,
-    rendered_command: Option<String>,
-    requires_approval: bool,
-    approval_reference: Option<String>,
-    signer: Option<String>,
-    transport: Option<String>,
-    /// Kind label only; never exposes env var values or raw password material.
-    auth_method_kind: Option<String>,
-    exit_code: Option<i32>,
-    session_id: Option<String>,
+struct Authorization {
+    command: String,
+    needs: Vec<ApprovalScope>,
+    reason: String,
 }
 
 impl Broker {
@@ -112,10 +146,22 @@ impl Broker {
             let compiled = CompiledProfile::compile(name.as_str(), profile)?;
             compiled_profiles.insert(name.clone(), compiled);
         }
+        let mut command_sets = BTreeMap::new();
+        for (name, set) in &config.commands {
+            let rules = set.rules.iter().map(|rule| {
+                CommandRule::parse(rule).map_err(|reason| BrokerError::InvalidCommandRule {
+                    set: name.clone(),
+                    rule: rule.clone(),
+                    reason,
+                })
+            });
+            command_sets.insert(name.clone(), rules.collect::<Result<Vec<_>, _>>()?);
+        }
 
         Ok(Self {
             config,
             compiled_profiles,
+            command_sets,
             secret_env,
         })
     }
@@ -128,20 +174,167 @@ impl Broker {
         &self.config.broker.audit_log_path
     }
 
-    pub fn session_manager(&self) -> crate::session::SessionManager {
-        let data_dir = self
-            .config
-            .broker
-            .audit_log_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        crate::session::SessionManager::new(
-            self.config.clone(),
-            self.compiled_profiles.clone(),
-            data_dir,
-        )
+    pub(crate) fn data_dir(&self) -> &Path {
+        self.audit_log_path().parent().unwrap_or(Path::new("."))
     }
+
+    pub(crate) fn approvals(&self) -> ApprovalStore {
+        ApprovalStore::new(self.data_dir())
+    }
+
+    pub(crate) fn server(&self, alias: &str) -> Result<&ServerConfig, BrokerError> {
+        self.config
+            .servers
+            .get(alias)
+            .ok_or_else(|| BrokerError::UnknownServer {
+                alias: alias.to_string(),
+            })
+    }
+
+    pub(crate) fn connect(&self, alias: &str) -> Result<Connection, BrokerError> {
+        Connection::prepare(&self.config, alias, self.server(alias)?, &self.secret_env)
+    }
+
+    /// Audit fields that describe a server.
+    pub(crate) fn server_context(&self, alias: &str) -> AuditContext {
+        let server = self.config.servers.get(alias);
+        AuditContext {
+            server_alias: Some(alias.to_string()),
+            environment: server.map(|server| server.environment.clone()),
+            signer: server.and_then(|server| self.certificate_signer(server)),
+            transport: Some("system_ssh".to_string()),
+            // Kind label only; password values are never recorded.
+            auth_method_kind: server.map(|server| server.auth_method.label().to_string()),
+            ..AuditContext::default()
+        }
+    }
+
+    // ── Approvals ────────────────────────────────────────────────────────────
+    // Only the operator should be able to call these.
+
+    pub fn servers_in_group(&self, group: &str) -> Vec<String> {
+        (self.config.servers.iter())
+            .filter(|(_, server)| server.group.as_deref() == Some(group))
+            .map(|(alias, _)| alias.as_str().to_string())
+            .collect()
+    }
+
+    pub fn approval_requests(&self) -> Vec<ApprovalRequest> {
+        let mut requests: Vec<_> = (self.approvals().requests().into_iter())
+            .map(|(_, request)| request)
+            .collect();
+        requests.sort_by_key(|request| request.requested_at_unix);
+        requests
+    }
+
+    pub fn approval_grants(&self) -> Vec<ApprovalGrant> {
+        let mut grants: Vec<_> = (self.approvals().grants().into_iter())
+            .map(|(_, grant)| grant)
+            .collect();
+        grants.sort_by_key(|grant| grant.expires_at_unix);
+        grants
+    }
+
+    pub fn grant_approval(
+        &self,
+        actor: &str,
+        servers: Vec<String>,
+        scope: ApprovalScope,
+        note: Option<String>,
+        ttl_seconds: u32,
+    ) -> AuditedOutcome<ApprovalGrant> {
+        let names = servers.join(", ");
+        let message = format!(
+            "{scope} on {names} for {ttl_seconds}s, note: {}",
+            note.as_deref().unwrap_or("-")
+        );
+        let context = match servers.as_slice() {
+            [server] => self.server_context(server),
+            _ => AuditContext::default(),
+        };
+        let result = self
+            .check_grantable(&servers, &scope, ttl_seconds)
+            .and_then(|()| self.approvals().grant(servers, scope, note, ttl_seconds));
+
+        let (outcome, message) = match &result {
+            Ok(_) => (AuditOutcome::Succeeded, message),
+            Err(error) => (AuditOutcome::Failed, error.to_string()),
+        };
+        let audit_event = new_audit_event(
+            actor,
+            AuditAction::ApprovalGrant,
+            outcome,
+            message,
+            AuditContext {
+                approval_reference: result.as_ref().ok().map(|grant| grant.id.clone()),
+                ..context
+            },
+        );
+        AuditedOutcome {
+            result,
+            audit_event,
+        }
+    }
+
+    /// Refuse grants that could never be used, so a typo is reported at once.
+    fn check_grantable(
+        &self,
+        servers: &[String],
+        scope: &ApprovalScope,
+        ttl_seconds: u32,
+    ) -> Result<(), BrokerError> {
+        let refuse = |reason: String| Err(BrokerError::NotGrantable { reason });
+        if servers.is_empty() {
+            return refuse("no server matches".to_string());
+        }
+        if !(1..=MAX_APPROVAL_TTL_SECONDS).contains(&ttl_seconds) {
+            return refuse("the time limit must be between 1 second and 8 hours".to_string());
+        }
+        for alias in servers {
+            let server = self.server(alias)?;
+            let usable = match scope {
+                ApprovalScope::Profile(name) => {
+                    server.allowed_profiles.iter().any(|p| p.as_str() == name)
+                }
+                ApprovalScope::Session(SessionMode::Restricted) => true,
+                ApprovalScope::Session(SessionMode::Unrestricted) => {
+                    server.allow_unrestricted_sessions
+                }
+                ApprovalScope::Commands(name) => {
+                    server.allow_commands.contains(name) || server.ask_commands.contains(name)
+                }
+                ApprovalScope::Command(_) => server.ask_unlisted,
+            };
+            if !usable {
+                return refuse(format!("server '{alias}' does not permit {scope}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revoke_approval(&self, actor: &str, id: &str) -> AuditedOutcome<String> {
+        let result = self.approvals().revoke(id);
+        let (outcome, message) = match &result {
+            Ok(what) => (AuditOutcome::Succeeded, what.clone()),
+            Err(error) => (AuditOutcome::Failed, error.to_string()),
+        };
+        let context = AuditContext {
+            approval_reference: Some(id.to_string()),
+            ..AuditContext::default()
+        };
+        AuditedOutcome {
+            result,
+            audit_event: new_audit_event(
+                actor,
+                AuditAction::ApprovalRevoke,
+                outcome,
+                message,
+                context,
+            ),
+        }
+    }
+
+    // ── Discovery ────────────────────────────────────────────────────────────
 
     pub fn config_validated_event(&self, actor: &str) -> AuditEvent {
         new_audit_event(
@@ -153,17 +346,10 @@ impl Broker {
         )
     }
 
-    pub fn list_hosts(&self, actor: &str) -> AuditedOutcome<Vec<HostSummary>> {
-        let hosts = self
-            .config
-            .servers
-            .iter()
-            .map(|(alias, server)| HostSummary {
-                alias: alias.as_str().to_string(),
-                environment: server.environment.clone(),
-                user: server.user.clone(),
-                requires_approval: self.server_requires_approval(server),
-            })
+    pub fn list_hosts(&self, actor: &str, group: Option<&str>) -> AuditedOutcome<Vec<HostSummary>> {
+        let hosts = (self.config.servers.iter())
+            .filter(|(_, server)| group.is_none() || server.group.as_deref() == group)
+            .map(|(alias, server)| host_summary(alias.as_str(), server))
             .collect::<Vec<_>>();
 
         let audit_event = new_audit_event(
@@ -180,412 +366,533 @@ impl Broker {
         }
     }
 
-    pub fn list_profiles(&self, actor: &str, alias: &str) -> AuditedOutcome<Vec<ProfileSummary>> {
-        let result = match self.config.servers.get(alias) {
-            Some(server) => Ok(self.profiles_for_server(server)),
-            None => Err(BrokerError::UnknownServer {
-                alias: alias.to_string(),
-            }),
-        };
-
-        let audit_event = match &result {
-            Ok(profiles) => new_audit_event(
-                actor,
-                AuditAction::ProfilesList,
+    pub fn describe_server(&self, actor: &str, alias: &str) -> AuditedOutcome<ServerDetails> {
+        let result = self.server(alias).map(|server| ServerDetails {
+            host: host_summary(alias, server),
+            commands: self.command_sets_for(server),
+            ask_unlisted: server.ask_unlisted,
+            allow_unrestricted_sessions: server.allow_unrestricted_sessions,
+            profiles: self.profiles_for(server),
+        });
+        let (outcome, message) = match &result {
+            Ok(details) => (
                 AuditOutcome::Succeeded,
-                format!("listed {} profiles for server '{alias}'", profiles.len()),
-                AuditContext {
-                    server_alias: Some(alias.to_string()),
-                    environment: self
-                        .config
-                        .servers
-                        .get(alias)
-                        .map(|server| server.environment.clone()),
-                    requires_approval: self
-                        .config
-                        .servers
-                        .get(alias)
-                        .map(|server| self.server_requires_approval(server))
-                        .unwrap_or(false),
-                    ..AuditContext::default()
-                },
+                format!(
+                    "listed {} command sets and {} profiles for server '{alias}'",
+                    details.commands.len(),
+                    details.profiles.len()
+                ),
             ),
-            Err(error) => new_audit_event(
+            Err(error) => (AuditOutcome::Blocked, error.to_string()),
+        };
+        AuditedOutcome {
+            audit_event: new_audit_event(
                 actor,
                 AuditAction::ProfilesList,
-                AuditOutcome::Blocked,
-                error.to_string(),
-                AuditContext {
-                    server_alias: Some(alias.to_string()),
-                    ..AuditContext::default()
-                },
+                outcome,
+                message,
+                self.server_context(alias),
             ),
-        };
-
-        AuditedOutcome {
             result,
-            audit_event,
         }
     }
 
-    pub fn plan_run(&self, request: RunRequest) -> AuditedOutcome<RunPlan> {
-        let result = self.plan_run_inner(&request);
-        let normalized_approval_reference =
-            normalize_approval_reference(request.approval_reference.as_deref());
-        let audit_event = match &result {
-            Ok(plan) => new_audit_event(
-                &request.actor,
-                AuditAction::RunPlan,
-                AuditOutcome::Planned,
-                "request validated and execution plan created".to_string(),
-                AuditContext {
-                    server_alias: Some(plan.server_alias.clone()),
-                    environment: Some(plan.environment.clone()),
-                    profile: Some(plan.profile.clone()),
-                    args: request.args.clone(),
-                    rendered_command: Some(plan.rendered_command.clone()),
-                    requires_approval: plan.requires_approval,
-                    approval_reference: normalized_approval_reference.clone(),
-                    signer: Some(plan.signer.clone()),
-                    transport: Some("system_ssh".to_string()),
-                    // Log kind label only; password values are never recorded.
-                    auth_method_kind: Some(plan.auth_method_label()),
-                    ..AuditContext::default()
-                },
-            ),
-            Err(error) => {
-                let server = self.config.servers.get(request.server_alias.as_str());
-                new_audit_event(
-                    &request.actor,
-                    AuditAction::RunPlan,
-                    AuditOutcome::Blocked,
-                    error.to_string(),
-                    AuditContext {
-                        server_alias: Some(request.server_alias.clone()),
-                        environment: server.map(|server| server.environment.clone()),
-                        profile: Some(request.profile.clone()),
-                        args: request.args.clone(),
-                        requires_approval: self.requires_approval_for_request(&request),
-                        approval_reference: normalized_approval_reference.clone(),
-                        signer: server.map(|server| self.effective_signer_name(server).to_string()),
-                        transport: Some("system_ssh".to_string()),
-                        auth_method_kind: server.map(|s| auth_method_kind_label(&s.auth_method)),
-                        ..AuditContext::default()
-                    },
-                )
-            }
-        };
-
-        AuditedOutcome {
-            result,
-            audit_event,
-        }
-    }
-
-    /// Plan **and execute** a run request, capturing all command output.
-    ///
-    /// Internally calls [`Self::plan_run`] first so every blocked or invalid
-    /// request is recorded in the audit log before any SSH connection is
-    /// attempted. If planning succeeds the SSH command is executed and a second
-    /// audit event records the outcome, including the exit code.
-    pub fn run(
-        &self,
-        request: RunRequest,
-    ) -> (AuditedOutcome<RunPlan>, AuditedOutcome<CommandOutput>) {
-        // Phase 1 — plan (policy + rendering).
-        let plan_outcome = self.plan_run(request.clone());
-
-        let plan = match &plan_outcome.result {
-            Ok(plan) => plan.clone(),
-            Err(_) => {
-                // Planning failed; return a stub exec outcome pairing the same error.
-                let blocked_event = new_audit_event(
-                    &request.actor,
-                    AuditAction::RunExecute,
-                    AuditOutcome::Blocked,
-                    "execution skipped because planning was blocked".to_string(),
-                    AuditContext {
-                        server_alias: Some(request.server_alias.clone()),
-                        profile: Some(request.profile.clone()),
-                        ..AuditContext::default()
-                    },
-                );
-                let exec_outcome = AuditedOutcome {
-                    result: Err(BrokerError::UnknownServer {
-                        alias: request.server_alias.clone(),
-                    }),
-                    audit_event: blocked_event,
-                };
-                return (plan_outcome, exec_outcome);
-            }
-        };
-
-        // Phase 2 — execute.
-        let server = self
-            .config
-            .servers
-            .get(plan.server_alias.as_str())
-            .expect("planned server alias must exist");
-        let exec_result = executor::execute_plan(&plan, server, &self.secret_env);
-
-        let exec_event = match &exec_result {
-            Ok(output) => new_audit_event(
-                &request.actor,
-                AuditAction::RunExecute,
-                AuditOutcome::Executed,
-                format!("command completed with exit code {}", output.exit_code),
-                AuditContext {
-                    server_alias: Some(plan.server_alias.clone()),
-                    environment: Some(plan.environment.clone()),
-                    profile: Some(plan.profile.clone()),
-                    args: request.args.clone(),
-                    rendered_command: Some(plan.rendered_command.clone()),
-                    requires_approval: plan.requires_approval,
-                    approval_reference: normalize_approval_reference(
-                        request.approval_reference.as_deref(),
-                    ),
-                    signer: Some(plan.signer.clone()),
-                    transport: Some("system_ssh".to_string()),
-                    auth_method_kind: Some(plan.auth_method_label()),
-                    exit_code: Some(output.exit_code),
-                    ..AuditContext::default()
-                },
-            ),
-            Err(error) => new_audit_event(
-                &request.actor,
-                AuditAction::RunExecute,
-                AuditOutcome::Failed,
-                error.to_string(),
-                AuditContext {
-                    server_alias: Some(plan.server_alias.clone()),
-                    environment: Some(plan.environment.clone()),
-                    profile: Some(plan.profile.clone()),
-                    args: request.args.clone(),
-                    rendered_command: Some(plan.rendered_command.clone()),
-                    requires_approval: plan.requires_approval,
-                    signer: Some(plan.signer.clone()),
-                    transport: Some("system_ssh".to_string()),
-                    auth_method_kind: Some(plan.auth_method_label()),
-                    ..AuditContext::default()
-                },
-            ),
-        };
-
-        (
-            plan_outcome,
-            AuditedOutcome {
-                result: exec_result,
-                audit_event: exec_event,
-            },
-        )
-    }
-
-    fn plan_run_inner(&self, request: &RunRequest) -> Result<RunPlan, BrokerError> {
-        let server = self
-            .config
-            .servers
-            .get(request.server_alias.as_str())
-            .ok_or_else(|| BrokerError::UnknownServer {
-                alias: request.server_alias.clone(),
-            })?;
-
-        let profile = self
-            .config
-            .profiles
-            .get(request.profile.as_str())
-            .ok_or_else(|| BrokerError::UnknownProfile {
-                profile: request.profile.clone(),
-            })?;
-
-        if !server
-            .allowed_profiles
-            .iter()
-            .any(|profile_name| profile_name.as_str() == request.profile)
-        {
-            return Err(BrokerError::ProfileNotAllowed {
-                server: request.server_alias.clone(),
-                profile: request.profile.clone(),
-            });
-        }
-
-        let requires_approval = self.server_requires_approval(server) || profile.requires_approval;
-        let approval_reference =
-            normalize_approval_reference(request.approval_reference.as_deref());
-        if requires_approval && approval_reference.is_none() {
-            return Err(BrokerError::ApprovalRequired {
-                server: request.server_alias.clone(),
-                profile: request.profile.clone(),
-            });
-        }
-
-        let compiled = self
-            .compiled_profiles
-            .get(request.profile.as_str())
-            .ok_or_else(|| BrokerError::UnknownProfile {
-                profile: request.profile.clone(),
-            })?;
-
-        let rendered_command = compiled.render(request.profile.as_str(), &request.args)?;
-
-        Ok(RunPlan {
-            server_alias: request.server_alias.clone(),
-            host: server.host.clone(),
-            port: server.port,
-            user: server.user.clone(),
-            environment: server.environment.clone(),
-            signer: self.effective_signer_name(server).to_string(),
-            profile: request.profile.clone(),
-            rendered_command,
-            requires_approval,
-            approval_provided: approval_reference.is_some(),
-            execution_mode: ExecutionMode::PlanOnly,
-            auth_method: server.auth_method.clone(),
-        })
-    }
-
-    fn profiles_for_server(&self, server: &ServerConfig) -> Vec<ProfileSummary> {
-        server
-            .allowed_profiles
-            .iter()
-            .filter_map(|profile_name| {
-                self.config
-                    .profiles
-                    .get(profile_name.as_str())
-                    .map(|profile| ProfileSummary {
-                        name: profile_name.as_str().to_string(),
-                        description: profile.description.clone(),
-                        requires_approval: self.server_requires_approval(server)
-                            || profile.requires_approval,
-                    })
+    fn command_sets_for(&self, server: &ServerConfig) -> Vec<CommandSetSummary> {
+        let allow = (server.allow_commands.iter()).map(|name| (name, server.needs_approval()));
+        let ask = server.ask_commands.iter().map(|name| (name, true));
+        allow
+            .chain(ask)
+            .map(|(name, requires_approval)| CommandSetSummary {
+                name: name.clone(),
+                description: (self.config.commands.get(name))
+                    .and_then(|set| set.description.clone()),
+                requires_approval,
+                rules: (self.rules(name).iter())
+                    .map(|rule| rule.source().to_string())
+                    .collect(),
             })
             .collect()
     }
 
-    fn effective_signer_name<'a>(&'a self, server: &'a ServerConfig) -> &'a str {
-        server
-            .signer
-            .as_ref()
-            .unwrap_or(&self.config.broker.default_signer)
-            .as_str()
+    fn profiles_for(&self, server: &ServerConfig) -> Vec<ProfileSummary> {
+        (server.allowed_profiles.iter())
+            .filter_map(|name| {
+                let profile = self.config.profiles.get(name.as_str())?;
+                let compiled = self.compiled_profiles.get(name.as_str())?;
+                Some(ProfileSummary {
+                    name: name.as_str().to_string(),
+                    description: profile.description.clone(),
+                    requires_approval: server.needs_approval() || profile.requires_approval,
+                    args: compiled.args(),
+                })
+            })
+            .collect()
     }
 
-    fn requires_approval_for_request(&self, request: &RunRequest) -> bool {
-        let server_requires_approval = self
-            .config
-            .servers
-            .get(request.server_alias.as_str())
-            .map(|server| self.server_requires_approval(server))
-            .unwrap_or(false);
-        let profile_requires_approval = self
-            .config
-            .profiles
-            .get(request.profile.as_str())
-            .map(|profile| profile.requires_approval)
-            .unwrap_or(false);
+    // ── Planning and execution ───────────────────────────────────────────────
 
-        server_requires_approval || profile_requires_approval
-    }
+    /// Check a request against policy. Runs nothing and uses no approval.
+    pub fn plan(&self, request: &RunRequest) -> AuditedOutcome<RunPlan> {
+        let session = match &request.target {
+            Target::Server(_) => None,
+            Target::Session(id) => Some(self.load_session(id)),
+        };
+        let alias = match (&request.target, &session) {
+            (Target::Server(alias), _) => Some(alias.clone()),
+            (_, Some(Ok(session))) => Some(session.server_alias.clone()),
+            _ => None,
+        };
+        let result = session
+            .transpose()
+            .and_then(|session| self.plan_inner(request, session));
 
-    fn server_requires_approval(&self, server: &ServerConfig) -> bool {
-        server.requires_approval || matches!(server.auth_method, AuthMethod::LegacyPassword)
-    }
-}
-
-fn auth_method_kind_label(method: &AuthMethod) -> String {
-    match method {
-        AuthMethod::Certificate => "certificate".to_string(),
-        AuthMethod::LegacyPassword => "legacy_password".to_string(),
-    }
-}
-
-fn normalize_approval_reference(value: Option<&str>) -> Option<String> {
-    value.and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
+        let (outcome, message) = match &result {
+            Ok(plan) => (AuditOutcome::Planned, plan.reason.clone()),
+            Err(error @ BrokerError::SessionExpired { .. }) => {
+                (AuditOutcome::Expired, error.to_string())
+            }
+            Err(error) => (AuditOutcome::Blocked, error.to_string()),
+        };
+        let mut context = match alias {
+            Some(alias) => self.server_context(&alias),
+            None => AuditContext::default(),
+        };
+        // For a blocked free-form command, record what was attempted.
+        context.rendered_command = match (&result, &request.action) {
+            (Ok(plan), _) => Some(plan.rendered_command.clone()),
+            (Err(_), Action::Command(text)) => Some(text.chars().take(MAX_COMMAND_LEN).collect()),
+            (Err(_), Action::Profile { .. }) => None,
+        };
+        context.requires_approval = match &result {
+            Ok(plan) => plan.requires_approval,
+            Err(error) => matches!(
+                error,
+                BrokerError::ApprovalRequired { .. } | BrokerError::ApprovalInvalid { .. }
+            ),
+        };
+        context.approval_reference = match &result {
+            Ok(plan) => join(&plan.approvals),
+            Err(_) => request.approval.clone(),
+        };
+        AuditedOutcome {
+            audit_event: run_event(request, AuditAction::RunPlan, outcome, message, context),
+            result,
         }
-    })
+    }
+
+    fn plan_inner(
+        &self,
+        request: &RunRequest,
+        session: Option<SessionRecord>,
+    ) -> Result<RunPlan, BrokerError> {
+        let alias = match (&request.target, &session) {
+            (_, Some(session)) => {
+                self.require_open(session)?;
+                session.server_alias.as_str()
+            }
+            (Target::Server(name) | Target::Session(name), None) => name,
+        };
+        let server = self.server(alias)?;
+        let Authorization {
+            command,
+            needs,
+            reason,
+        } = match &request.action {
+            Action::Profile { name, args } => {
+                self.authorize_profile(alias, server, name, args, session.as_ref())?
+            }
+            Action::Command(text) => {
+                self.authorize_command(alias, server, text, session.as_ref())?
+            }
+        };
+        let approvals = (needs.iter())
+            .zip(self.approval_ids(request, alias, &needs))
+            .map(|(scope, id)| {
+                let grant = (self.approvals()).check(&request.actor, id, alias, scope);
+                grant.map(|grant| grant.id)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(RunPlan {
+            server_alias: alias.to_string(),
+            host: server.host.clone(),
+            port: server.port,
+            user: server.user.clone(),
+            environment: server.environment.clone(),
+            signer: self.certificate_signer(server),
+            auth_method: server.auth_method.label(),
+            profile: match &request.action {
+                Action::Profile { name, .. } => Some(name.clone()),
+                Action::Command(_) => None,
+            },
+            rendered_command: command,
+            reason,
+            requires_approval: !needs.is_empty(),
+            approvals,
+            session_id: session.as_ref().map(|session| session.id.clone()),
+            needs,
+            session,
+        })
+    }
+
+    fn authorize_profile(
+        &self,
+        alias: &str,
+        server: &ServerConfig,
+        name: &str,
+        args: &BTreeMap<String, String>,
+        session: Option<&SessionRecord>,
+    ) -> Result<Authorization, BrokerError> {
+        let (Some(profile), Some(compiled)) = (
+            self.config.profiles.get(name),
+            self.compiled_profiles.get(name),
+        ) else {
+            return Err(BrokerError::UnknownProfile {
+                profile: name.to_string(),
+            });
+        };
+        if !server.allowed_profiles.iter().any(|p| p.as_str() == name) {
+            return Err(BrokerError::ProfileNotAllowed {
+                server: alias.to_string(),
+                profile: name.to_string(),
+            });
+        }
+        let protected = profile.requires_approval || is_protected(server, session);
+        Ok(Authorization {
+            command: compiled.render(name, args)?,
+            needs: (protected.then(|| ApprovalScope::Profile(name.to_string())))
+                .into_iter()
+                .collect(),
+            reason: format!("permitted by profile '{name}'"),
+        })
+    }
+
+    fn authorize_command(
+        &self,
+        alias: &str,
+        server: &ServerConfig,
+        text: &str,
+        session: Option<&SessionRecord>,
+    ) -> Result<Authorization, BrokerError> {
+        let text = text.trim();
+        if text.len() > MAX_COMMAND_LEN {
+            return Err(BrokerError::CommandTooLong {
+                length: text.len(),
+                max: MAX_COMMAND_LEN,
+            });
+        }
+        let refuse = |reason: String| BrokerError::CommandNotAllowed {
+            server: alias.to_string(),
+            reason,
+        };
+        if text.is_empty() || text.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(refuse(
+                "it is empty or contains a line break or control character".to_string(),
+            ));
+        }
+        if session.is_some_and(|session| session.mode == SessionMode::Unrestricted) {
+            require_unrestricted(alias, server)?;
+            return Ok(Authorization {
+                command: text.to_string(),
+                needs: Vec::new(),
+                reason: "permitted by an unrestricted session".to_string(),
+            });
+        }
+        match self.match_command_sets(alias, server, text, session) {
+            Ok(authorization) => Ok(authorization),
+            Err(_) if server.ask_unlisted => Ok(Authorization {
+                command: text.to_string(),
+                needs: vec![ApprovalScope::Command(text.to_string())],
+                reason: "the operator approved this exact command".to_string(),
+            }),
+            Err(reason) => Err(refuse(reason)),
+        }
+    }
+
+    /// Every part of the command must be covered. A set in `ask_commands` wins over
+    /// one in `allow_commands`.
+    fn match_command_sets(
+        &self,
+        alias: &str,
+        server: &ServerConfig,
+        text: &str,
+        session: Option<&SessionRecord>,
+    ) -> Result<Authorization, String> {
+        let line = CommandLine::parse(text)?;
+        let store = self.approvals();
+        let protected = is_protected(server, session);
+        let mut commands = Vec::new();
+        let mut needs = Vec::new();
+        let mut used = Vec::new();
+        for words in line.commands() {
+            let matching = |sets: &[String]| -> Vec<(String, Vec<String>)> {
+                sets.iter()
+                    .filter_map(|set| Some((set.clone(), permitted(self.rules(set), &words)?)))
+                    .collect()
+            };
+            let asks = matching(&server.ask_commands);
+            let allows = matching(&server.allow_commands);
+            let ask = !asks.is_empty() || protected;
+            let candidates = if asks.is_empty() { allows } else { asks };
+            let is_granted = |set: &str| {
+                store.is_granted(None, alias, &ApprovalScope::Commands(set.to_string()))
+            };
+            let (set, words) = (candidates.iter())
+                .find(|(set, _)| ask && is_granted(set))
+                .or(candidates.first())
+                .cloned()
+                .ok_or_else(|| self.explain_refusal(server, &words))?;
+            let scope = ApprovalScope::Commands(set.clone());
+            if ask && !needs.contains(&scope) {
+                needs.push(scope);
+            }
+            if !used.contains(&set) {
+                used.push(set);
+            }
+            commands.push(words);
+        }
+        Ok(Authorization {
+            command: line.render(&commands),
+            needs,
+            reason: format!("permitted by command set {}", used.join(", ")),
+        })
+    }
+
+    /// Name the refused command and the permitted forms of the same program.
+    fn explain_refusal(&self, server: &ServerConfig, words: &[String]) -> String {
+        let command = crate::printable(&words.join(" "));
+        let program = words.first().map(String::as_str).unwrap_or_default();
+        let forms: Vec<_> = (server.allow_commands.iter().chain(&server.ask_commands))
+            .flat_map(|set| self.rules(set))
+            .filter(|rule| rule.source().split_whitespace().next() == Some(program))
+            .map(CommandRule::source)
+            .collect();
+        if forms.is_empty() {
+            format!("no rule covers `{command}`")
+        } else {
+            format!(
+                "no rule covers `{command}`; permitted forms: {}",
+                forms.join("; ")
+            )
+        }
+    }
+
+    fn rules(&self, set: &str) -> &[CommandRule] {
+        self.command_sets.get(set).map_or(&[], Vec::as_slice)
+    }
+
+    /// The SSH command a plan would run. Issues no credentials.
+    pub fn describe(&self, plan: &RunPlan) -> String {
+        self.server(&plan.server_alias)
+            .map(|server| executor::describe(server, &plan.rendered_command))
+            .unwrap_or_default()
+    }
+
+    /// Execute a plan from [`Self::plan`], using its approvals.
+    ///
+    /// The caller must append the plan's audit event first, so that a command
+    /// never runs without a record of it.
+    pub fn execute(&self, request: &RunRequest, plan: &RunPlan) -> AuditedOutcome<CommandOutput> {
+        let mut approvals = Vec::new();
+        let result = self.execute_inner(request, plan, &mut approvals);
+        let (outcome, message, exit_code) = match &result {
+            Ok(output) => (
+                AuditOutcome::Executed,
+                output.summary(),
+                Some(output.exit_code),
+            ),
+            Err(error @ BrokerError::SessionExpired { .. }) => {
+                (AuditOutcome::Expired, error.to_string(), None)
+            }
+            Err(error) => (AuditOutcome::Failed, error.to_string(), None),
+        };
+        let context = AuditContext {
+            rendered_command: Some(plan.rendered_command.clone()),
+            requires_approval: plan.requires_approval,
+            approval_reference: join(&approvals),
+            exit_code,
+            ..self.server_context(&plan.server_alias)
+        };
+        AuditedOutcome {
+            audit_event: run_event(request, AuditAction::RunExecute, outcome, message, context),
+            result,
+        }
+    }
+
+    fn execute_inner(
+        &self,
+        request: &RunRequest,
+        plan: &RunPlan,
+        approvals: &mut Vec<String>,
+    ) -> Result<CommandOutput, BrokerError> {
+        let alias = plan.server_alias.as_str();
+        let server = self.server(alias)?;
+        if let Some(session) = &plan.session {
+            self.require_alive(session)?;
+        }
+        // Connect first, so that a signing failure does not waste an approval.
+        let connection = match &plan.session {
+            Some(_) => None,
+            None => Some(self.connect(alias)?),
+        };
+        let ids = self.approval_ids(request, alias, &plan.needs);
+        for (scope, id) in plan.needs.iter().zip(ids) {
+            let grant = (self.approvals()).consume(&request.actor, id, alias, scope)?;
+            approvals.push(grant.id);
+        }
+        let timeout = Duration::from_secs(self.config.broker.command_timeout_seconds);
+        match (&plan.session, connection) {
+            (Some(session), _) => {
+                executor::execute_in_session(session, &plan.rendered_command, timeout)
+            }
+            (None, Some(connection)) => {
+                executor::execute(&connection, server, &plan.rendered_command, timeout)
+            }
+            (None, None) => unreachable!("connected above"),
+        }
+    }
+
+    /// The caller's approval id for each scope. If the id fits some scopes, the
+    /// others use any approval that matches.
+    fn approval_ids<'a>(
+        &self,
+        request: &'a RunRequest,
+        alias: &str,
+        needs: &[ApprovalScope],
+    ) -> Vec<Option<&'a str>> {
+        let id = request.approval.as_deref();
+        let fits: Vec<_> = (needs.iter())
+            .map(|scope| self.approvals().is_granted(id, alias, scope))
+            .collect();
+        let fits_none = !fits.contains(&true);
+        (fits.into_iter())
+            .map(|fits| id.filter(|_| fits || fits_none))
+            .collect()
+    }
+
+    fn certificate_signer(&self, server: &ServerConfig) -> Option<String> {
+        (server.auth_method == AuthMethod::Certificate)
+            .then(|| self.config.signer_name(server).map(str::to_string))
+            .flatten()
+    }
 }
 
-fn new_audit_event(
-    actor: &str,
+/// Whether the server's own approval flag still applies. An approval used to open
+/// the session already covers it.
+fn is_protected(server: &ServerConfig, session: Option<&SessionRecord>) -> bool {
+    server.needs_approval() && session.is_none_or(|session| session.approval_reference.is_none())
+}
+
+pub(crate) fn require_unrestricted(alias: &str, server: &ServerConfig) -> Result<(), BrokerError> {
+    if !server.allow_unrestricted_sessions {
+        return Err(BrokerError::UnrestrictedSessionNotAllowed {
+            server: alias.to_string(),
+        });
+    }
+    if !server.needs_approval() {
+        return Err(BrokerError::UnrestrictedSessionRequiresServerApprovalFlag {
+            server: alias.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn host_summary(alias: &str, server: &ServerConfig) -> HostSummary {
+    HostSummary {
+        alias: alias.to_string(),
+        group: server.group.clone(),
+        environment: server.environment.clone(),
+        user: server.user.clone(),
+        requires_approval: server.needs_approval(),
+    }
+}
+
+fn join(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| ids.join(","))
+}
+
+fn run_event(
+    request: &RunRequest,
     action: AuditAction,
     outcome: AuditOutcome,
     message: String,
     context: AuditContext,
 ) -> AuditEvent {
-    AuditEvent {
-        event_id: Uuid::new_v4(),
-        occurred_at: OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
-        actor: actor.to_string(),
+    let (profile, args) = match &request.action {
+        Action::Profile { name, args } => (Some(name.clone()), args.clone()),
+        Action::Command(_) => (None, BTreeMap::new()),
+    };
+    let (action, session_id) = match &request.target {
+        Target::Server(_) => (action, None),
+        Target::Session(id) => (AuditAction::SessionCommand, Some(id.clone())),
+    };
+    new_audit_event(
+        &request.actor,
         action,
         outcome,
         message,
-        server_alias: context.server_alias,
-        environment: context.environment,
-        profile: context.profile,
-        args: context.args,
-        rendered_command: context.rendered_command,
-        requires_approval: context.requires_approval,
-        approval_reference: context.approval_reference,
-        signer: context.signer,
-        transport: context.transport,
-        auth_method_kind: context.auth_method_kind,
-        exit_code: context.exit_code,
-        session_id: context.session_id,
-    }
+        AuditContext {
+            profile,
+            args,
+            session_id,
+            ..context
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs};
+    use agent_ssh_common::parse_config;
 
-    use agent_ssh_common::{AuditOutcome, AuthMethod, parse_config};
-    use tempfile::tempdir;
+    use super::*;
 
-    use super::{Broker, RunRequest};
-
-    const VALID_CONFIG: &str = r#"
+    const CONFIG: &str = r#"
 [broker]
-cert_ttl_seconds = 120
-audit_log_path = "./data/test-audit.jsonl"
-default_signer = "step_ca"
+audit_log_path = "audit.jsonl"
+default_signer = "ca"
 
-[signers.step_ca]
-kind = "step-ca"
+[signers.ca]
+kind = "local-ca"
+ca_key = "ca"
+
+[commands.diagnose]
+rules = ["df [-h]", "journalctl [-u= -n=]", "systemctl status *"]
+
+[commands.operate]
+rules = ["systemctl restart api", "systemctl status sshd"]
+
+[commands.deploy]
+rules = ["systemctl reload api"]
+
+[groups.web]
+user = "deploy"
+environment = "staging"
+allow_commands = ["diagnose"]
+ask_commands = ["operate", "deploy"]
+
+[servers.web-1]
+group = "web"
+host = "10.0.0.1"
+
+[servers.web-2]
+group = "web"
+host = "10.0.0.2"
+ask_unlisted = true
 
 [servers.staging-api]
 host = "10.0.1.10"
 user = "deploy"
 environment = "staging"
-allowed_profiles = ["logs", "disk"]
+allowed_profiles = ["logs", "disk", "guarded"]
 
 [servers.prod-web-1]
 host = "10.0.10.21"
 user = "deploy"
 environment = "production"
 allowed_profiles = ["logs"]
+allow_commands = ["diagnose"]
 requires_approval = true
-
-[profiles.logs]
-template = "journalctl -u {{service}} --since {{since}} --no-pager"
-
-[profiles.disk]
-template = "df -h"
-"#;
-
-    const LEGACY_PASSWORD_CONFIG: &str = r#"
-[broker]
-cert_ttl_seconds = 120
-audit_log_path = "./data/test-audit.jsonl"
-default_signer = "step_ca"
-
-[signers.step_ca]
-kind = "step-ca"
+allow_unrestricted_sessions = true
 
 [servers.legacy-db]
 host = "10.0.5.12"
@@ -597,381 +904,430 @@ password_secret_ref_env_var = "AGENT_SSH_LEGACY_DB_PASSWORD_REF"
 legacy_password_acknowledged = true
 fail2ban_allowlist_confirmed = true
 
+[profiles.logs]
+template = "journalctl -u {{service}} --since {{since}} --no-pager"
+
 [profiles.disk]
 template = "df -h"
+
+[profiles.guarded]
+template = "uptime"
+requires_approval = true
 "#;
 
-    fn fixture_broker() -> Broker {
-        let config = match parse_config(VALID_CONFIG) {
-            Ok(config) => config,
-            Err(error) => panic!("valid config should parse: {error}"),
-        };
+    fn fixture() -> (tempfile::TempDir, Broker) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = parse_config(CONFIG).expect("config");
+        config.broker.audit_log_path = dir.path().join("audit.jsonl");
+        (dir, Broker::from_config(config).expect("broker"))
+    }
 
-        match Broker::from_config(config) {
-            Ok(broker) => broker,
-            Err(error) => panic!("valid broker should initialize: {error}"),
+    fn command(target: Target, text: &str) -> RunRequest {
+        RunRequest {
+            actor: "test".to_string(),
+            target,
+            action: Action::Command(text.to_string()),
+            approval: None,
         }
     }
 
-    // ── Core planning ────────────────────────────────────────────────────────
+    fn on(server: &str) -> Target {
+        Target::Server(server.to_string())
+    }
+
+    fn profile(server: &str, name: &str, args: &[(&str, &str)]) -> RunRequest {
+        let args = args
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()));
+        RunRequest {
+            action: Action::Profile {
+                name: name.to_string(),
+                args: args.collect(),
+            },
+            ..command(on(server), "")
+        }
+    }
+
+    const LOGS: [(&str, &str); 2] = [("service", "api"), ("since", "10 min ago")];
+
+    fn error(outcome: AuditedOutcome<RunPlan>) -> String {
+        assert_eq!(outcome.audit_event.outcome, AuditOutcome::Blocked);
+        outcome.result.expect_err("must be blocked").to_string()
+    }
+
+    fn grant(broker: &Broker, servers: &[&str], scope: ApprovalScope) -> ApprovalGrant {
+        let servers = servers.iter().map(|server| server.to_string()).collect();
+        let outcome = broker.grant_approval("operator", servers, scope, None, 60);
+        outcome.result.expect("grant")
+    }
+
+    /// Record a session without connecting.
+    fn session(broker: &Broker, server: &str, mode: SessionMode, approval: Option<&str>) -> Target {
+        let record = SessionRecord {
+            id: format!("{server}-{mode}-{}", approval.is_some()),
+            server_alias: server.to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 22,
+            user: "deploy".to_string(),
+            environment: "staging".to_string(),
+            auth_method_kind: "certificate".to_string(),
+            mode,
+            opened_at_unix: 4_000_000_000,
+            ttl_seconds: 300,
+            idle_timeout_seconds: 60,
+            approval_reference: approval.map(str::to_string),
+            control_socket_path: "/nonexistent/agent-ssh.sock".to_string(),
+        };
+        broker.save_session(&record).expect("save");
+        Target::Session(record.id)
+    }
+
+    // ── Command sets ─────────────────────────────────────────────────────────
 
     #[test]
-    fn plan_run_escapes_arguments_and_marks_plan_only() {
-        let broker = fixture_broker();
-        let mut args = BTreeMap::new();
-        args.insert("service".to_string(), "api".to_string());
-        args.insert("since".to_string(), "10 min ago".to_string());
+    fn allowed_commands_run_without_asking() {
+        let (_dir, broker) = fixture();
+        let outcome = broker.plan(&command(on("web-1"), "df -h && journalctl -u 'my api'"));
+        let plan = outcome.result.expect("allowed");
+        assert_eq!(plan.rendered_command, "df -h && journalctl -u 'my api'");
+        assert!(!plan.requires_approval);
+        assert_eq!(
+            outcome.audit_event.message,
+            "permitted by command set diagnose"
+        );
+    }
 
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "logs".to_string(),
-            args,
-            approval_reference: None,
-        });
+    #[test]
+    fn refused_command_is_recorded_and_explained() {
+        let (_dir, broker) = fixture();
+        let outcome = broker.plan(&command(on("web-1"), "journalctl --vacuum-time=1s"));
+        let event = &outcome.audit_event;
+        assert_eq!(
+            event.rendered_command.as_deref(),
+            Some("journalctl --vacuum-time=1s")
+        );
+        let message = error(outcome);
+        assert!(
+            message.contains("permitted forms: journalctl [-u= -n=]"),
+            "{message}"
+        );
+        let unknown = error(broker.plan(&command(on("web-1"), "rm -rf /")));
+        assert!(unknown.contains("no rule covers `rm -rf /`"), "{unknown}");
+        assert!(broker.approval_requests().is_empty(), "nothing to approve");
+    }
 
-        let plan = match outcome.result {
-            Ok(plan) => plan,
-            Err(error) => panic!("plan should succeed: {error}"),
+    #[test]
+    fn ask_set_needs_one_grant_that_then_covers_many_commands_on_its_servers() {
+        let (_dir, broker) = fixture();
+        let restart = command(on("web-1"), "systemctl restart api");
+        let message = error(broker.plan(&restart));
+        let [request] = &broker.approval_requests()[..] else {
+            panic!("one request expected");
         };
+        assert!(
+            message.contains(&format!("--request {}", request.id)),
+            "{message}"
+        );
 
+        let granted = grant(&broker, &["web-1"], request.scope.clone());
+        for _ in 0..3 {
+            let plan = broker.plan(&restart).result.expect("granted");
+            assert_eq!(plan.approvals, std::slice::from_ref(&granted.id));
+        }
+        broker
+            .plan(&command(on("web-1"), "df -h; systemctl restart api"))
+            .result
+            .expect("mixed line");
+        error(broker.plan(&command(on("web-2"), "systemctl restart api")));
+        broker
+            .revoke_approval("operator", &granted.id)
+            .result
+            .expect("revoke");
+        error(broker.plan(&restart));
+    }
+
+    #[test]
+    fn approval_id_applies_only_to_the_set_it_is_for() {
+        let (_dir, broker) = fixture();
+        let mut request = command(on("web-1"), "systemctl restart api; systemctl reload api");
+        let set = |name: &str| ApprovalScope::Commands(name.to_string());
+        let operate = grant(&broker, &["web-1"], set("operate"));
+        request.approval = Some(operate.id);
+        error(broker.plan(&request));
+        grant(&broker, &["web-1"], set("deploy"));
+        assert_eq!(
+            broker.plan(&request).result.expect("both").approvals.len(),
+            2
+        );
+        request.approval = Some("invented".to_string());
+        error(broker.plan(&request));
+    }
+
+    #[test]
+    fn ask_wins_over_a_wider_allow_rule() {
+        let (_dir, broker) = fixture();
+        broker
+            .plan(&command(on("web-1"), "systemctl status api"))
+            .result
+            .expect("allowed");
+        error(broker.plan(&command(on("web-1"), "systemctl status sshd")));
+    }
+
+    #[test]
+    fn unlisted_command_can_be_approved_once_and_only_as_written() {
+        let (_dir, broker) = fixture();
+        let raw = "for f in /srv/*; do du -sh $f; done";
+        error(broker.plan(&command(on("web-2"), raw)));
+        let scope = broker.approval_requests()[0].scope.clone();
+        grant(&broker, &["web-2"], scope);
+        error(broker.plan(&command(on("web-2"), &raw.replace("du", "rm"))));
+        let request = command(on("web-2"), raw);
+        let plan = broker.plan(&request).result.expect("approved");
+        assert_eq!(plan.rendered_command, raw);
+
+        let store = broker.approvals();
+        store
+            .consume("test", None, "web-2", &plan.needs[0])
+            .expect("first use");
+        error(broker.plan(&request));
+    }
+
+    #[test]
+    fn protected_server_needs_a_grant_even_for_allowed_commands() {
+        let (_dir, broker) = fixture();
+        error(broker.plan(&command(on("prod-web-1"), "df -h")));
+        grant(
+            &broker,
+            &["prod-web-1"],
+            ApprovalScope::Commands("diagnose".to_string()),
+        );
+        broker
+            .plan(&command(on("prod-web-1"), "df -h"))
+            .result
+            .expect("granted");
+    }
+
+    #[test]
+    fn grants_that_could_never_be_used_are_refused() {
+        let (_dir, broker) = fixture();
+        let refused = |server: &str, scope: ApprovalScope, ttl| {
+            let servers = vec![server.to_string()];
+            let outcome = broker.grant_approval("operator", servers, scope, None, ttl);
+            outcome.result.expect_err("must be refused");
+        };
+        let operate = || ApprovalScope::Commands("operate".to_string());
+        refused("prod-web-1", operate(), 60);
+        refused("nope", operate(), 60);
+        refused("web-1", operate(), 0);
+        refused("web-1", operate(), MAX_APPROVAL_TTL_SECONDS + 1);
+        refused(
+            "web-1",
+            ApprovalScope::Session(SessionMode::Unrestricted),
+            60,
+        );
+        refused("web-1", ApprovalScope::Command("id".to_string()), 60);
+        refused("web-1", ApprovalScope::Profile("disk".to_string()), 60);
+        assert_eq!(broker.servers_in_group("web"), ["web-1", "web-2"]);
+    }
+
+    // ── Sessions ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn sessions_follow_the_same_policy_as_single_commands() {
+        let (_dir, broker) = fixture();
+        let open = session(&broker, "web-1", SessionMode::Restricted, None);
+        broker
+            .plan(&command(open.clone(), "df -h"))
+            .result
+            .expect("allowed");
+        error(broker.plan(&command(open.clone(), "rm x")));
+        error(broker.plan(&command(open, "systemctl restart api")));
+
+        let unapproved = session(&broker, "prod-web-1", SessionMode::Restricted, None);
+        error(broker.plan(&command(unapproved, "df -h")));
+        let approved = session(&broker, "prod-web-1", SessionMode::Restricted, Some("x"));
+        broker
+            .plan(&command(approved.clone(), "df -h"))
+            .result
+            .expect("covered");
+        error(broker.plan(&command(approved, "rm x")));
+    }
+
+    #[test]
+    fn unrestricted_session_runs_anything_until_the_server_forbids_it() {
+        let (_dir, mut broker) = fixture();
+        let open = session(&broker, "prod-web-1", SessionMode::Unrestricted, Some("x"));
+        let request = command(open, "echo $HOME > /tmp/x");
+        let plan = broker.plan(&request).result.expect("unrestricted");
+        assert_eq!(plan.rendered_command, "echo $HOME > /tmp/x");
+        error(broker.plan(&RunRequest {
+            action: Action::Command("id\nrm x".to_string()),
+            ..request.clone()
+        }));
+
+        let alias = agent_ssh_common::ServerAlias::new("prod-web-1").expect("alias");
+        let server = broker.config.servers.get_mut(&alias).expect("server");
+        server.allow_unrestricted_sessions = false;
+        error(broker.plan(&request));
+    }
+
+    #[test]
+    fn profile_approval_applies_inside_an_approved_session() {
+        let (_dir, broker) = fixture();
+        let open = session(&broker, "staging-api", SessionMode::Restricted, Some("x"));
+        let request = RunRequest {
+            target: open,
+            ..profile("", "guarded", &[])
+        };
+        error(broker.plan(&request));
+        grant(
+            &broker,
+            &["staging-api"],
+            ApprovalScope::Profile("guarded".to_string()),
+        );
+        broker.plan(&request).result.expect("granted");
+    }
+
+    #[test]
+    fn missing_expired_and_path_like_sessions_are_refused() {
+        let (_dir, broker) = fixture();
+        for id in ["missing", "../audit", ""] {
+            let outcome = broker.plan(&command(Target::Session(id.to_string()), "df"));
+            assert_eq!(outcome.audit_event.session_id.as_deref(), Some(id));
+            assert!(error(outcome).contains("not found"), "{id}");
+        }
+        let Target::Session(id) = session(&broker, "web-1", SessionMode::Restricted, None) else {
+            panic!("session target");
+        };
+        let mut record = broker.load_session(&id).expect("load");
+        broker.close_session("test", &id).result.expect("close");
+        record.opened_at_unix = 0;
+        broker.save_session(&record).expect("save");
+        let outcome = broker.plan(&command(Target::Session(id), "df"));
+        assert_eq!(outcome.audit_event.outcome, AuditOutcome::Expired);
+        assert_eq!(outcome.audit_event.server_alias.as_deref(), Some("web-1"));
+    }
+
+    // ── Profiles ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn profile_plan_escapes_arguments() {
+        let (_dir, broker) = fixture();
+        let outcome = broker.plan(&profile("staging-api", "logs", &LOGS));
+        let plan = outcome.result.expect("plan");
         assert_eq!(
             plan.rendered_command,
             "journalctl -u 'api' --since '10 min ago' --no-pager"
         );
-        assert!(matches!(outcome.audit_event.outcome, AuditOutcome::Planned));
-    }
-
-    #[test]
-    fn blocks_missing_approval() {
-        let broker = fixture_broker();
-        let mut args = BTreeMap::new();
-        args.insert("service".to_string(), "api".to_string());
-        args.insert("since".to_string(), "10 min ago".to_string());
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "prod-web-1".to_string(),
-            profile: "logs".to_string(),
-            args,
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-        assert!(matches!(outcome.audit_event.outcome, AuditOutcome::Blocked));
-        assert!(outcome.audit_event.requires_approval);
-    }
-
-    #[test]
-    fn accepts_valid_approval_reference() {
-        let broker = fixture_broker();
-        let mut args = BTreeMap::new();
-        args.insert("service".to_string(), "nginx".to_string());
-        args.insert("since".to_string(), "5 min ago".to_string());
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "prod-web-1".to_string(),
-            profile: "logs".to_string(),
-            args,
-            approval_reference: Some("CAB-9999".to_string()),
-        });
-
-        let plan = outcome.result.expect("plan with approval should succeed");
-        assert!(plan.approval_provided);
-        assert!(plan.requires_approval);
-    }
-
-    #[test]
-    fn writes_jsonl_audit_records() {
-        let mut broker = fixture_broker();
-        let tempdir = match tempdir() {
-            Ok(tempdir) => tempdir,
-            Err(error) => panic!("tempdir should be created: {error}"),
-        };
-        broker.config.broker.audit_log_path = tempdir.path().join("audit.jsonl");
-        let logger = broker.audit_logger();
-        let event = broker.config_validated_event("test");
-
-        if let Err(error) = logger.append(&event) {
-            panic!("audit append should succeed: {error}");
-        }
-
-        let contents = match fs::read_to_string(tempdir.path().join("audit.jsonl")) {
-            Ok(contents) => contents,
-            Err(error) => panic!("audit log should be readable: {error}"),
-        };
-
-        assert!(contents.contains("\"action\":\"config_validate\""));
-        assert!(contents.contains("\"outcome\":\"succeeded\""));
-    }
-
-    #[test]
-    fn rejects_blank_approval_references() {
-        let broker = fixture_broker();
-        let mut args = BTreeMap::new();
-        args.insert("service".to_string(), "api".to_string());
-        args.insert("since".to_string(), "10 min ago".to_string());
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "prod-web-1".to_string(),
-            profile: "logs".to_string(),
-            args,
-            approval_reference: Some("   ".to_string()),
-        });
-
-        assert!(outcome.result.is_err());
-        assert!(outcome.audit_event.requires_approval);
-        assert_eq!(outcome.audit_event.approval_reference, None);
-    }
-
-    #[test]
-    fn rejects_unknown_alias_exactly() {
-        let broker = fixture_broker();
-        let outcome = broker.list_profiles("test", "staging");
-
-        assert!(outcome.result.is_err());
-    }
-
-    #[test]
-    fn rejects_profile_not_allowed_for_server() {
-        let broker = fixture_broker();
-        // "logs" is not in staging-api's allowed_profiles... wait, it is.
-        // Use a profile that is not allowed: "disk" is allowed for staging-api but not prod-web-1.
-        let mut args = BTreeMap::new();
-        args.insert("service".to_string(), "nginx".to_string());
-        args.insert("since".to_string(), "1 min ago".to_string());
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "prod-web-1".to_string(),
-            profile: "disk".to_string(), // not in prod-web-1.allowed_profiles
-            args,
-            approval_reference: Some("CAB-1".to_string()),
-        });
-
-        assert!(outcome.result.is_err());
-        let err_msg = outcome.result.expect_err("expected error").to_string();
-        assert!(err_msg.contains("not allowed"), "{err_msg}");
-    }
-
-    #[test]
-    fn rejects_unknown_profile() {
-        let broker = fixture_broker();
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "nonexistent".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-    }
-
-    #[test]
-    fn rejects_unknown_server_in_run() {
-        let broker = fixture_broker();
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "does-not-exist".to_string(),
-            profile: "logs".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-        let err_msg = outcome.result.expect_err("expected error").to_string();
-        assert!(err_msg.contains("not configured"), "{err_msg}");
-    }
-
-    // ── Auth method propagation ──────────────────────────────────────────────
-
-    #[test]
-    fn plan_carries_certificate_auth_method_by_default() {
-        let broker = fixture_broker();
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-
-        let plan = outcome.result.expect("plan should succeed");
-        assert_eq!(plan.auth_method, AuthMethod::Certificate);
-        assert_eq!(plan.auth_method_label(), "certificate");
-    }
-
-    #[test]
-    fn audit_log_records_certificate_auth_method_kind() {
-        let mut broker = fixture_broker();
-        let tempdir = tempdir().expect("tempdir");
-        broker.config.broker.audit_log_path = tempdir.path().join("audit.jsonl");
-        let logger = broker.audit_logger();
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-
-        logger.append(&outcome.audit_event).expect("append");
-
-        let contents = fs::read_to_string(tempdir.path().join("audit.jsonl")).expect("read");
-
-        assert!(
-            contents.contains("\"auth_method_kind\":\"certificate\""),
-            "certificate auth label should be logged: {contents}"
-        );
-        assert!(
-            !contents.contains("sshpass"),
-            "password-oriented transport details must not appear in audit log: {contents}"
-        );
-    }
-
-    #[test]
-    fn legacy_password_runs_require_approval_even_when_server_does_not_flag_it() {
-        let config = parse_config(LEGACY_PASSWORD_CONFIG).expect("legacy config");
-        let broker = Broker::from_config(config).expect("broker");
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "legacy-db".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-        assert!(outcome.audit_event.requires_approval);
+        assert_eq!(plan.auth_method, "certificate");
+        assert_eq!(outcome.audit_event.outcome, AuditOutcome::Planned);
         assert_eq!(
             outcome.audit_event.auth_method_kind.as_deref(),
-            Some("legacy_password")
+            Some("certificate")
         );
     }
 
     #[test]
-    fn plan_carries_legacy_password_auth_method_and_redacted_audit_kind() {
-        let config = parse_config(LEGACY_PASSWORD_CONFIG).expect("legacy config");
-        let broker = Broker::from_config(config).expect("broker");
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "legacy-db".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: Some("CAB-77".to_string()),
-        });
-
-        let plan = outcome.result.expect("plan should succeed");
-        assert_eq!(plan.auth_method, AuthMethod::LegacyPassword);
-        assert_eq!(plan.auth_method_label(), "legacy_password");
-        assert_eq!(
-            outcome.audit_event.auth_method_kind.as_deref(),
-            Some("legacy_password")
-        );
-        let audit_debug = format!("{:?}", outcome.audit_event);
-        assert!(
-            !audit_debug.contains("AGENT_SSH_LEGACY_DB_PASSWORD_REF"),
-            "env var names must not appear in audit output: {audit_debug}"
-        );
-        assert!(
-            !audit_debug.contains("os_keychain:"),
-            "secret references must not appear in audit output: {audit_debug}"
-        );
-    }
-
-    #[test]
-    fn list_hosts_marks_legacy_password_server_as_approval_required() {
-        let config = parse_config(LEGACY_PASSWORD_CONFIG).expect("legacy config");
-        let broker = Broker::from_config(config).expect("broker");
-        let outcome = broker.list_hosts("test");
-        let hosts = outcome.result.expect("hosts");
-        let legacy = hosts
-            .iter()
-            .find(|host| host.alias == "legacy-db")
-            .expect("legacy-db host");
-        assert!(legacy.requires_approval);
-    }
-
-    // ── Injection / adversarial inputs ──────────────────────────────────────
-
-    #[test]
-    fn rejects_extra_args_not_in_template() {
-        let broker = fixture_broker();
-        let mut args = BTreeMap::new();
-        // "disk" template has no placeholders.
-        args.insert("injected".to_string(), "value".to_string());
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "disk".to_string(),
-            args,
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-        let err = outcome.result.expect_err("expected error").to_string();
-        assert!(err.contains("unexpected argument"), "{err}");
-    }
-
-    #[test]
-    fn rejects_missing_required_arg() {
-        let broker = fixture_broker();
-        // "logs" requires service and since; supply only service.
-        let mut args = BTreeMap::new();
-        args.insert("service".to_string(), "api".to_string());
-
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "logs".to_string(),
-            args,
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-        let err = outcome.result.expect_err("expected error").to_string();
-        assert!(err.contains("missing required argument"), "{err}");
-    }
-
-    #[test]
-    fn audit_event_does_not_contain_rendered_command_on_block() {
-        let broker = fixture_broker();
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "prod-web-1".to_string(),
-            profile: "logs".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-
-        assert!(outcome.result.is_err());
-        // On a blocked request the rendered command must be absent.
+    fn protected_profile_run_needs_a_real_approval() {
+        let (_dir, broker) = fixture();
+        let mut request = profile("prod-web-1", "logs", &LOGS);
+        let outcome = broker.plan(&request);
+        assert!(outcome.audit_event.requires_approval);
         assert_eq!(outcome.audit_event.rendered_command, None);
+        error(outcome);
+
+        request.approval = Some("CAB-9999".to_string());
+        assert!(error(broker.plan(&request)).contains("approval is not valid"));
+
+        let scope = ApprovalScope::Profile("logs".to_string());
+        request.approval = Some(grant(&broker, &["prod-web-1"], scope).id);
+        assert!(
+            broker
+                .plan(&request)
+                .result
+                .expect("approved")
+                .requires_approval
+        );
     }
 
     #[test]
-    fn list_hosts_returns_all_servers() {
-        let broker = fixture_broker();
-        let outcome = broker.list_hosts("test");
-        let hosts = outcome.result.expect("list_hosts should succeed");
+    fn refuses_unknown_names_and_wrong_arguments() {
+        let (_dir, broker) = fixture();
+        for (request, expected) in [
+            (profile("nope", "logs", &LOGS), "not configured"),
+            (profile("staging-api", "nope", &[]), "not configured"),
+            (profile("prod-web-1", "disk", &[]), "not allowed"),
+            (
+                profile("staging-api", "logs", &LOGS[..1]),
+                "missing required argument",
+            ),
+            (
+                profile("staging-api", "disk", &[("x", "y")]),
+                "unexpected argument",
+            ),
+        ] {
+            let message = error(broker.plan(&request));
+            assert!(message.contains(expected), "{message}");
+        }
+        broker
+            .describe_server("test", "staging")
+            .result
+            .expect_err("no prefix match");
+    }
+
+    #[test]
+    fn password_servers_always_need_approval_and_leak_no_secret_names() {
+        let (_dir, broker) = fixture();
+        let outcome = broker.plan(&profile("legacy-db", "disk", &[]));
+        assert!(outcome.audit_event.requires_approval);
+        assert!(!format!("{:?}", outcome.audit_event).contains("PASSWORD_REF"));
+        assert!(error(outcome).contains("approval is required"));
+    }
+
+    // ── Discovery ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn describes_what_a_server_permits() {
+        let (_dir, broker) = fixture();
+        let hosts = broker
+            .list_hosts("test", Some("web"))
+            .result
+            .expect("hosts");
         assert_eq!(hosts.len(), 2);
-        assert!(hosts.iter().any(|host| host.alias == "staging-api"));
-        assert!(hosts.iter().any(|host| host.alias == "prod-web-1"));
+        assert_eq!(
+            broker.list_hosts("test", None).result.expect("hosts").len(),
+            5
+        );
+
+        let details = broker
+            .describe_server("test", "web-1")
+            .result
+            .expect("details");
+        let sets: Vec<_> = (details.commands.iter())
+            .map(|set| (set.name.as_str(), set.requires_approval))
+            .collect();
+        assert_eq!(
+            sets,
+            [("diagnose", false), ("operate", true), ("deploy", true)]
+        );
+        let details = broker
+            .describe_server("test", "staging-api")
+            .result
+            .expect("details");
+        assert!(
+            details
+                .profiles
+                .iter()
+                .any(|p| p.name == "logs" && p.args.len() == 2)
+        );
     }
 
     #[test]
-    fn list_profiles_returns_allowed_profiles_only() {
-        let broker = fixture_broker();
-        let outcome = broker.list_profiles("test", "prod-web-1");
-        let profiles = outcome.result.expect("list_profiles should succeed");
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].name, "logs");
+    fn invalid_rules_stop_the_config_from_loading() {
+        let config = parse_config(&CONFIG.replace("df [-h]", "bash *")).expect("config");
+        let message = Broker::from_config(config)
+            .expect_err("open rule")
+            .to_string();
+        assert!(message.contains("command set 'diagnose'"), "{message}");
     }
 }

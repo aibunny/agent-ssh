@@ -1,35 +1,57 @@
-# Threat Model
+# Threat model
 
-## Assets
+The broker limits what an AI agent can do over SSH. It assumes the agent may be wrong, or may follow instructions that someone hid in its input.
 
-- Short-lived session credentials issued by future signer backends
-- Broker configuration that maps aliases to infrastructure
-- Audit records describing broker decisions and rendered commands
-- Approval metadata for protected actions
+## What is protected
 
-## Trust Boundaries
+- The SSH keys, the CA key, and password references
+- The config, which holds the policy
+- Approvals
+- The audit log
+- The remote servers
 
-- Untrusted caller input enters through the CLI or the agent-facing layer.
-- Configuration is trusted operator input but still validated because mistakes can weaken policy.
-- Signer backends are privileged dependencies and must remain broker-controlled.
-- Remote SSH servers are separate trust domains that must be configured to trust the broker’s user CA.
+## Who is trusted
 
-## Threats And Initial Mitigations
+- The operator, who writes the config and grants approvals, is trusted. Validation catches some mistakes.
+- The agent is not trusted. Everything it sends is checked.
+- The remote server is a separate system. The broker does not check what a permitted program does there.
 
-- Prompt injection: callers can only choose configured aliases, profiles, and named args; arbitrary shell is not accepted.
-- Unsafe command composition: template parsing rejects shell metacharacters and renders placeholder values as single escaped arguments.
-- Alias confusion: resolution is exact-match only and never falls back to raw host details.
-- Credential persistence: signer-backed execution is deferred until ephemeral credential handling is implemented correctly; legacy password compatibility uses opaque secret references and askpass instead of storing raw passwords in agent-visible surfaces.
-- Lateral movement: per-server allowed profile lists and approval gates constrain what a caller can request.
-- Privilege escalation: root login is permitted only as a break-glass exception and should be reserved for tightly controlled administrative cases; prefer non-root users for routine access.
-- Accidental production access: production aliases can be marked as approval-required and remain distinct from staging aliases.
-- Weak auditability: broker decisions and rendered commands are written as structured JSONL records.
-- Weak temp file handling: design requires restrictive permissions and explicit cleanup for future OpenSSH-compatible credential material.
-- Fail2ban exposure: the secure default removes password and keyboard-interactive fallbacks, while the legacy password compatibility lane limits auth to a single password attempt and requires explicit operator acknowledgment plus fail2ban allowlisting guidance.
-- Unsafe defaults: missing aliases, unknown profiles, extra args, and missing approvals all fail closed.
+## The account decides how strong the limit is
 
-## Residual Risks
+| | Broker runs as the agent's user | Broker has its own account |
+|---|---|---|
+| Rules, approvals, and log for requests sent through the broker | Yes | Yes |
+| The agent cannot read keys or the config | No | Yes |
+| The agent cannot grant approvals or change the policy | No | Yes |
+| The agent cannot edit the audit log | No | Yes |
+| The log names the operating system user who called | No | Yes |
 
-- Local JSONL audit files can still be altered by a privileged local user.
-- Approval references are opaque strings in the foundation milestone, not cryptographically verified approvals.
-- Template restrictions may need refinement as supported command profiles expand.
+The first column guards against mistakes only. An agent in that column can avoid the broker completely. [Give the broker its own account](../README.md#give-the-broker-its-own-account) describes the setup.
+
+The second column holds only if the agent's user has no other way to become root or `agent-ssh`, such as a general `sudo` rule.
+
+## Threats and what the broker does
+
+| Threat | Response |
+|---|---|
+| The agent sends a command you did not permit | Each part of the command must match a rule. The rest is refused, or waits for your approval. |
+| The agent hides a second command in the first | The broker splits the text into words, refuses what a shell would expand or redirect, and sends its own quoted copy. |
+| The agent invents an approval | Only an approval that the operator granted counts. It must match the server and the request, and it expires. |
+| The agent changes a command after you approved it | An approval for one command covers that exact text. |
+| The agent floods you with requests | Identical requests are stored once, and at most 100 can wait. |
+| A request contains characters that hide its meaning | `approval list` and `audit` print hidden characters as escape codes. |
+| A certificate leaks | It works for one remote user and expires after `cert_ttl_seconds`. A `local-ca` certificate permits no forwarding and no terminal. |
+| Someone replaces the server | The broker refuses a changed host key. With `host_key` set, it also checks the first connection. |
+| A command never ends or prints too much | The broker stops waiting at the timeout and limits the output it keeps. |
+| A session is forgotten | It closes at its idle timeout or at the end of its lifetime. |
+
+## What the broker does not protect against
+
+- **A permitted program that does more than you expect.** The broker checks only the words of a command. The remote `PATH` chooses the program, and a symlink can lead a permitted path elsewhere. Give the remote account only the permissions the work needs.
+- **An unrestricted session.** It runs any command the remote account can run until it closes.
+- **Output.** The agent sees everything a permitted command prints, including secrets in a log file. That text can also contain instructions meant for the agent.
+- **Secrets in commands.** The audit log stores commands and profile arguments as plain text.
+- **Changes to the log by the broker's account or root.** The log has no signatures.
+- **The first connection to a server without `host_key`.** The broker trusts the key it sees.
+- **A command that was cut off.** After a timeout, the remote program may continue until it next writes output.
+- **Repeated failed logins.** A tool such as fail2ban on the server may block the broker's address. The broker makes one password attempt for each connection and never prompts, but it does not limit how often an agent connects.

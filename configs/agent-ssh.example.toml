@@ -1,77 +1,94 @@
+# A larger example: two groups, certificates, and stricter production rules.
+# `agent-ssh init` writes a smaller starter config.
+
 [broker]
-cert_ttl_seconds = 120
 audit_log_path = "./data/audit.jsonl"
-default_signer = "step_ca"
+default_signer = "ca"
+cert_ttl_seconds = 120
+command_timeout_seconds = 300
 
-[signers.step_ca]
-kind = "step-ca"
-ca_url = "https://ca.internal.example"
-provisioner = "agent-ssh"
-subject = "agent-ssh-broker"
+# Signs a new key for every connection. The servers must trust this CA;
+# see scripts/install-server-ca-trust.sh.
+[signers.ca]
+kind = "local-ca"
+ca_key = "/var/lib/agent-ssh/ca"
 
-[servers.staging-api]
-host = "10.0.1.10"
-port = 22
+# Or use step-ca:
+# [signers.ca]
+# kind = "step-ca"
+# ca_url = "https://ca.internal.example"
+# provisioner = "agent-ssh"
+# password_file = "/etc/agent-ssh/step-password"
+
+[commands.diagnose]
+description = "Look at the system without changing it"
+rules = [
+  "uptime",
+  "df [-h]",
+  "free [-h]",
+  "ps aux",
+  "systemctl status [--no-pager] *",
+  "journalctl [-u= -n= --since= --no-pager]",
+  "grep [-i -v -E -c] *",
+  "tail [-n=] /var/log/* ...",
+]
+
+[commands.operate]
+description = "Restart or reload our own services"
+rules = [
+  "sudo -n systemctl restart api",
+  "sudo -n systemctl reload nginx",
+]
+
+[groups.staging]
 user = "deploy"
 environment = "staging"
-allowed_profiles = ["logs", "disk", "ps"]
+allow_commands = ["diagnose", "operate"]
+ask_unlisted = true
 
-[servers.prod-web-1]
-host = "10.0.10.21"
-port = 22
+[groups.production]
 user = "deploy"
 environment = "production"
-allowed_profiles = ["logs", "disk"]
-requires_approval = true
-# allow_unrestricted_sessions = true  # optional: lets agents open approval-gated arbitrary-command sessions
+allow_commands = ["diagnose"]
+ask_commands = ["operate"]
 
-# Discouraged root-login exception:
-# [servers.breakglass-root]
-# host = "10.0.30.40"
-# port = 22
-# user = "root"
-# root_login_acknowledged = true
-# environment = "recovery"
-# allowed_profiles = ["disk"]
+[servers.staging-api]
+group = "staging"
+host = "10.0.1.10"
 
+[servers.prod-web-1]
+group = "production"
+host = "10.0.10.21"
+
+[servers.prod-web-2]
+group = "production"
+host = "10.0.10.22"
+
+# Every command here needs an approval, including read-only ones.
 [servers.db-backup]
+group = "production"
 host = "10.0.20.30"
-port = 22
 user = "backup"
-environment = "production"
-allowed_profiles = ["disk"]
+ask_commands = []
+allowed_profiles = ["logs"]
 requires_approval = true
 
-# Optional legacy password compatibility server.
-# Store only an opaque reference in a sibling .env file, for example:
-# AGENT_SSH_LEGACY_WEB_PASSWORD_REF=os_keychain:agent-ssh:legacy-web
+# Profiles are fixed commands with named arguments.
+[profiles.logs]
+description = "View service logs"
+template = "journalctl -u {{service}} --since {{since}} --no-pager"
+allowed_values = { service = ["postgresql", "pgbackrest"] }
+
+# Password login, only for servers that cannot use keys yet. The password stays in
+# the OS keychain; a .env file next to this config holds a reference to it:
+#   AGENT_SSH_LEGACY_WEB_PASSWORD_REF=os_keychain:agent-ssh:legacy-web
 #
 # [servers.legacy-web]
 # host = "10.0.20.5"
-# port = 22
 # user = "deploy"
 # environment = "migration"
-# allowed_profiles = ["logs"]
+# allow_commands = ["diagnose"]
 # auth_method = "legacy_password"
 # password_secret_ref_env_var = "AGENT_SSH_LEGACY_WEB_PASSWORD_REF"
 # legacy_password_acknowledged = true
 # fail2ban_allowlist_confirmed = true
-
-[profiles.logs]
-description = "View service logs"
-template = "journalctl -u {{service}} --since {{since}} --no-pager"
-
-[profiles.disk]
-description = "Show disk usage"
-template = "df -h"
-
-[profiles.ps]
-description = "List running processes"
-template = "ps aux"
-
-# Operational note:
-# agent-ssh defaults to publickey-only non-interactive SSH. Legacy password
-# compatibility is opt-in, approval-gated, and uses a single askpass-driven
-# password attempt. If your infrastructure uses fail2ban and routes broker
-# traffic through fixed egress IPs, allowlist those IPs/CIDRs in fail2ban's
-# ignoreip setting on the remote hosts.

@@ -3,4 +3,4 @@
 /data/*.jsonl
 !/data/.gitkeep
 agent-ssh.toml
-.env
+.env/.idea/

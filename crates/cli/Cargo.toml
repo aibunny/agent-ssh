@@ -4,6 +4,7 @@ authors.workspace = true
 edition.workspace = true
 homepage.workspace = true
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -14,8 +15,12 @@ categories = ["command-line-utilities", "authentication"]
 [dependencies]
 agent-ssh-broker.workspace = true
 agent-ssh-common.workspace = true
+agent-ssh-mcp.workspace = true
 clap.workspace = true
+rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

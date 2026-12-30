@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditAction {
     ConfigValidate,
@@ -19,9 +19,13 @@ pub enum AuditAction {
     SessionExpire,
     /// A command was executed within a broker-controlled interactive session.
     SessionCommand,
+    /// The operator issued an approval.
+    ApprovalGrant,
+    /// The operator revoked an approval or declined a request.
+    ApprovalRevoke,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOutcome {
     Succeeded,
@@ -30,8 +34,9 @@ pub enum AuditOutcome {
     Planned,
     /// SSH command was sent to the remote host and output was captured.
     /// Check `exit_code` to determine whether the command itself succeeded.
+    /// 255 usually means that `ssh` could not connect.
     Executed,
-    /// Broker could not initiate the SSH connection (not a remote command failure).
+    /// The broker could not start `ssh`, for example because signing failed.
     Failed,
     /// Request was explicitly denied by session policy.
     Denied,
@@ -39,7 +44,7 @@ pub enum AuditOutcome {
     Expired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub event_id: Uuid,
     pub occurred_at: String,

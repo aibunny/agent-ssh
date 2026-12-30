@@ -1,6 +1,8 @@
-use std::{io, path::PathBuf};
+use std::{env, io, path::PathBuf};
 
 use thiserror::Error;
+
+use crate::approval::ApprovalScope;
 
 #[derive(Debug, Error)]
 pub enum BrokerError {
@@ -11,8 +13,38 @@ pub enum BrokerError {
     UnknownProfile { profile: String },
     #[error("profile '{profile}' is not allowed for server '{server}'")]
     ProfileNotAllowed { server: String, profile: String },
-    #[error("approval is required for server '{server}' and profile '{profile}'")]
-    ApprovalRequired { server: String, profile: String },
+    #[error(
+        "approval is required for {scope} on '{server}'; {}",
+        next_step(.request.as_deref())
+    )]
+    ApprovalRequired {
+        server: String,
+        scope: ApprovalScope,
+        /// The pending request, unless too many are already waiting.
+        request: Option<String>,
+    },
+    #[error(
+        "approval is not valid for {scope} on '{server}': \
+         it is unknown, used, expired, or for something else"
+    )]
+    ApprovalInvalid {
+        server: String,
+        scope: ApprovalScope,
+    },
+    #[error("no approval or request has the id '{id}'")]
+    ApprovalNotFound { id: String },
+    #[error("cannot grant this approval: {reason}")]
+    NotGrantable { reason: String },
+    #[error("command is not allowed on server '{server}': {reason}")]
+    CommandNotAllowed { server: String, reason: String },
+    #[error("command length {length} exceeds maximum {max} bytes")]
+    CommandTooLong { length: usize, max: usize },
+    #[error("command set '{set}' has an invalid rule '{rule}': {reason}")]
+    InvalidCommandRule {
+        set: String,
+        rule: String,
+        reason: String,
+    },
     #[error("missing required argument '{name}' for profile '{profile}'")]
     MissingArgument { profile: String, name: String },
     #[error("unexpected argument '{name}' for profile '{profile}'")]
@@ -21,6 +53,12 @@ pub enum BrokerError {
         "argument '{name}' for profile '{profile}' contains control characters and is rejected"
     )]
     InvalidArgumentValue { profile: String, name: String },
+    #[error("argument '{name}' for profile '{profile}' must be one of: {allowed}")]
+    ArgumentNotAllowed {
+        profile: String,
+        name: String,
+        allowed: String,
+    },
     #[error("profile '{profile}' has an unsafe template: {reason}")]
     UnsafeTemplate { profile: String, reason: String },
 
@@ -31,6 +69,10 @@ pub enum BrokerError {
     AuditSerialize { source: serde_json::Error },
 
     // ── Execution errors ─────────────────────────────────────────────────────
+    #[error("signer '{name}' failed: {reason}")]
+    SignerFailed { name: String, reason: String },
+    #[error("failed to prepare temporary connection files: {source}")]
+    ConnectionFiles { source: io::Error },
     #[error("legacy password auth is misconfigured for server '{server}'")]
     LegacyPasswordConfigMissing { server: String },
     #[error(
@@ -62,11 +104,8 @@ pub enum BrokerError {
     #[error("session '{id}' was not found; it may have expired or been closed")]
     SessionNotFound { id: String },
     /// Session TTL has elapsed.
-    #[error("session '{id}' has expired (TTL elapsed)")]
+    #[error("session '{id}' has expired (lifetime or idle timeout reached)")]
     SessionExpired { id: String },
-    /// Session idle timeout has elapsed.
-    #[error("session '{id}' has been closed due to idle timeout")]
-    SessionIdleTimeout { id: String },
     /// Server does not allow unrestricted sessions.
     #[error(
         "server '{server}' does not allow unrestricted sessions; \
@@ -76,24 +115,35 @@ pub enum BrokerError {
     /// Server requires `requires_approval = true` for unrestricted sessions.
     #[error("server '{server}' must have requires_approval = true to allow unrestricted sessions")]
     UnrestrictedSessionRequiresServerApprovalFlag { server: String },
-    /// Unrestricted session was requested without an approval reference.
-    #[error(
-        "an approval reference is required to open an unrestricted session on server '{server}'"
-    )]
-    UnrestrictedSessionRequiresApproval { server: String },
-    /// A command was denied by session policy.
-    #[error("command denied for server '{server}': {reason}")]
-    SessionCommandDenied { server: String, reason: String },
-    /// Command exceeds the maximum allowed length.
-    #[error("command length {length} exceeds maximum {max} characters")]
-    SessionCommandTooLong { length: usize, max: usize },
+    #[error("server '{server}' uses password auth, which does not support sessions")]
+    SessionNotSupported { server: String },
     /// I/O error within a session operation.
     #[error("session I/O error: {source}")]
     SessionIo { source: io::Error },
-    /// Failed to read or write the session registry.
-    #[error("session registry error at {path}: {source}")]
-    SessionRegistryIo { path: PathBuf, source: io::Error },
+    /// Failed to read or write session or approval records.
+    #[error("broker state error at {path}: {source}")]
+    StateIo { path: PathBuf, source: io::Error },
     /// Failed to parse a session registry record.
-    #[error("session registry parse error: {source}")]
-    SessionRegistryParse { source: serde_json::Error },
+    #[error("broker state parse error: {source}")]
+    StateParse { source: serde_json::Error },
+}
+
+fn next_step(request: Option<&str>) -> String {
+    let program = operator_program();
+    match request {
+        Some(id) => {
+            format!("ask the operator to run `{program} approval grant --request {id}`, then retry")
+        }
+        None => format!(
+            "too many requests are waiting; ask the operator to run `{program} approval list`"
+        ),
+    }
+}
+
+/// How the operator starts this program. `sudo` needs the full path of a broker with its own account.
+pub fn operator_program() -> String {
+    match (env::var_os("SUDO_USER"), env::current_exe()) {
+        (Some(_), Ok(path)) => format!("sudo {}", path.display()),
+        _ => "agent-ssh".to_string(),
+    }
 }

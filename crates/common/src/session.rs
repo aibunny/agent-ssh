@@ -40,13 +40,11 @@ pub struct SessionRecord {
     pub mode: SessionMode,
     /// Unix timestamp (seconds) when the session was opened.
     pub opened_at_unix: i64,
-    /// Unix timestamp (seconds) of the last command execution (or open time initially).
-    pub last_used_at_unix: i64,
     /// Session TTL in seconds from open time.
     pub ttl_seconds: u64,
-    /// Idle timeout in seconds from last command.
+    /// Idle timeout in seconds. Enforced by OpenSSH through `ControlPersist`.
     pub idle_timeout_seconds: u64,
-    /// Approval reference recorded at session open time.
+    /// Approval grant used to open the session.
     pub approval_reference: Option<String>,
     /// Filesystem path to the SSH ControlMaster socket.
     pub control_socket_path: String,
@@ -57,11 +55,5 @@ impl SessionRecord {
     pub fn is_expired(&self, now_unix: i64) -> bool {
         let age = now_unix.saturating_sub(self.opened_at_unix);
         age > self.ttl_seconds as i64
-    }
-
-    /// Returns true if the session's idle timeout has elapsed.
-    pub fn is_idle_timed_out(&self, now_unix: i64) -> bool {
-        let idle = now_unix.saturating_sub(self.last_used_at_unix);
-        idle > self.idle_timeout_seconds as i64
     }
 }

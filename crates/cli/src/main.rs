@@ -1,13 +1,37 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     env, fs,
+    io::{self, ErrorKind, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{self, ExitCode},
+    thread,
+    time::Duration,
 };
 
-use agent_ssh_broker::{AuditedOutcome, Broker, RunRequest, describe_invocation};
-use agent_ssh_common::load_config;
-use clap::{Args, Parser, Subcommand};
+use agent_ssh_broker::{
+    Action, ApprovalGrant, ApprovalRequest, ApprovalScope, AuditFilter, AuditReader, BrokerError,
+    CommandOutput, OpenSessionRequest, RunRequest, Target, operator_program, printable,
+};
+use agent_ssh_common::{AuditEvent, AuditOutcome, SessionMode};
+use agent_ssh_mcp::{AgentSshClient, AgentSshError};
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+/// Config used when the broker runs as its own account.
+const SYSTEM_CONFIG: &str = "/etc/agent-ssh/agent-ssh.toml";
+const STARTER_CONFIG: &str = include_str!("starter.toml");
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
+
+// Unlike `println!`, these do not panic when the reader has gone, as in `... | head`.
+macro_rules! out {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stdout(), $($arg)*); }};
+}
+macro_rules! err {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stderr(), $($arg)*); }};
+}
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -15,125 +39,148 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "agent-ssh",
     version,
-    about = "Security-first SSH broker: run named commands on named servers without exposing credentials"
+    about = "SSH broker for AI agents: they run the commands you permit and never hold the keys"
 )]
 struct Cli {
-    /// Path to the TOML configuration file.
-    /// Falls back to $AGENT_SSH_CONFIG, then agent-ssh.toml in the current directory.
+    /// Path to the config file [default: $AGENT_SSH_CONFIG, then ./agent-ssh.toml, or
+    /// /etc/agent-ssh/agent-ssh.toml as root]
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Label recorded in every audit event to identify the caller.
+    /// Label recorded in every audit event to identify the caller
     #[arg(long, global = true, default_value = "cli")]
     actor: String,
+    /// Print one JSON document on standard output, including for errors
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Configuration management
+    /// Check the config file
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Server listing
+    /// List servers, or show what one permits
     Hosts {
         #[command(subcommand)]
         command: HostsCommand,
     },
-    /// Profile listing
+    /// List the profiles of a server
     Profiles {
         #[command(subcommand)]
         command: ProfilesCommand,
     },
-    /// Plan a run request (shows what would execute, does not connect)
+    /// Check whether a command is permitted, without connecting
+    #[command(visible_alias = "check")]
     Run(RunArgs),
-    /// Plan and execute a run request, capturing all output
+    /// Run a command or profile on a server
     Exec(ExecArgs),
-    /// Create a starter agent-ssh.toml in the current directory
-    Init(InitArgs),
-    /// Manage interactive SSH sessions
+    /// Share one connection between several commands
     Session {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Review and answer approval requests (operator only)
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
+    /// Show the audit log (operator only)
+    Audit(AuditArgs),
+    /// Serve the broker to an MCP client over standard input and output
+    Mcp,
+    /// Write a starter config
+    Init(InitArgs),
 }
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
-    /// Validate the configuration file and exit
+    /// Validate the config file and exit
     Validate,
 }
 
 #[derive(Debug, Subcommand)]
 enum HostsCommand {
-    /// List all configured server aliases
-    List,
+    /// List the configured servers
+    List {
+        /// Only servers in this group
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// Show the commands and profiles a server permits
+    Show { server: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum ProfilesCommand {
-    /// List profiles allowed for a given server
-    List(ProfileListArgs),
+    /// List profiles allowed for a server
+    List {
+        #[arg(long)]
+        server: String,
+    },
 }
 
 #[derive(Debug, Args)]
-struct ProfileListArgs {
+#[command(group = ArgGroup::new("action").required(true).args(["cmd", "profile"]))]
+struct ActionArgs {
+    /// Command line to run, checked against the server's command sets
     #[arg(long)]
-    server: String,
+    cmd: Option<String>,
+    /// Profile to run
+    #[arg(long)]
+    profile: Option<String>,
+    /// Profile argument as key=value, repeated for each argument
+    #[arg(long = "arg", conflicts_with = "cmd")]
+    args: Vec<String>,
+    /// Use this approval id [default: any matching approval]
+    #[arg(long)]
+    approval: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct RunArgs {
     #[arg(long)]
     server: String,
-    #[arg(long)]
-    profile: String,
-    /// Named arguments in key=value form, repeated for each argument.
-    #[arg(long = "arg")]
-    args: Vec<String>,
-    /// Approval reference (ticket ID, change record, etc.) required for
-    /// servers and profiles that have requires_approval = true.
-    #[arg(long)]
-    approval: Option<String>,
+    #[command(flatten)]
+    action: ActionArgs,
 }
 
 #[derive(Debug, Args)]
 struct ExecArgs {
-    #[arg(long)]
-    server: String,
-    #[arg(long)]
-    profile: String,
-    /// Named arguments in key=value form, repeated for each argument.
-    #[arg(long = "arg")]
-    args: Vec<String>,
-    /// Approval reference required for requires_approval servers/profiles.
-    #[arg(long)]
-    approval: Option<String>,
-    /// Show the exact SSH command that would be run, then exit without executing.
+    #[command(flatten)]
+    run: RunArgs,
+    /// Show the SSH command that would run, then exit
     #[arg(long)]
     dry_run: bool,
 }
 
 #[derive(Debug, Args)]
 struct InitArgs {
-    /// Path to write the starter config (default: agent-ssh.toml).
     #[arg(long, default_value = "agent-ssh.toml")]
     output: PathBuf,
-    /// Overwrite the file if it already exists.
+    /// Overwrite the file if it already exists
     #[arg(long)]
     force: bool,
 }
 
 #[derive(Debug, Subcommand)]
 enum SessionCommand {
-    /// Open a new interactive session and print the session ID
+    /// Open a session and print its id
     Open(SessionOpenArgs),
-    /// Execute a command in an existing session
-    Exec(SessionExecArgs),
-    /// Close an existing session
-    Close(SessionCloseArgs),
-    /// List all open sessions
+    /// Run a command or profile in a session
+    Exec {
+        /// Session id from `session open`
+        #[arg(long)]
+        session: String,
+        #[command(flatten)]
+        action: ActionArgs,
+    },
+    /// Close a session
+    Close { session: String },
+    /// List open sessions
     List,
 }
 
@@ -141,247 +188,385 @@ enum SessionCommand {
 struct SessionOpenArgs {
     #[arg(long)]
     server: String,
-    /// Session mode: "restricted" (profile-based, default) or "unrestricted" (any command; requires server opt-in + approval)
-    #[arg(long, default_value = "restricted")]
-    mode: String,
-    /// Session TTL in seconds (default: 300, max: 3600)
+    /// "restricted" applies the server's rules; "unrestricted" runs anything and needs approval
+    #[arg(long, default_value = "restricted", value_parser = parse_session_mode)]
+    mode: SessionMode,
+    /// Total lifetime in seconds [default: 900, max: 3600]
     #[arg(long)]
     ttl: Option<u64>,
-    /// Idle timeout in seconds (default: 60)
+    /// Close after this many seconds without use [default: 300]
     #[arg(long)]
     idle_timeout: Option<u64>,
-    /// Approval reference required for unrestricted sessions and approval-gated servers
+    /// Use this approval id [default: any matching approval]
     #[arg(long)]
     approval: Option<String>,
 }
 
-#[derive(Debug, Args)]
-struct SessionExecArgs {
-    /// Session ID returned by `session open`
-    #[arg(long)]
-    session: String,
-    /// Profile to run (restricted mode)
-    #[arg(long)]
-    profile: Option<String>,
-    /// Named arguments in key=value form (restricted mode, repeated)
-    #[arg(long = "arg")]
-    args: Vec<String>,
-    /// Raw command to execute (unrestricted mode)
-    #[arg(long)]
-    cmd: Option<String>,
+#[derive(Debug, Subcommand)]
+enum ApprovalCommand {
+    /// Show waiting requests and active approvals
+    List,
+    /// Approve a request, or grant access in advance
+    Grant(GrantArgs),
+    /// Withdraw an approval or decline a request
+    Revoke { id: String },
 }
 
 #[derive(Debug, Args)]
-struct SessionCloseArgs {
-    /// Session ID to close
-    session: String,
+#[command(
+    group = ArgGroup::new("where").required(true).args(["request", "server", "group"]),
+    group = ArgGroup::new("what").args(["commands", "profile", "session"]),
+)]
+struct GrantArgs {
+    /// Approve this request from `approval list`
+    #[arg(long, conflicts_with = "what")]
+    request: Option<String>,
+    /// Server to grant access to
+    #[arg(long, requires = "what")]
+    server: Option<String>,
+    /// Every server now in this group (with --commands)
+    #[arg(long, requires = "commands")]
+    group: Option<String>,
+    /// Permit this command set until the approval expires
+    #[arg(long)]
+    commands: Option<String>,
+    /// Permit one run of this profile
+    #[arg(long)]
+    profile: Option<String>,
+    /// Permit opening one session: restricted or unrestricted
+    #[arg(long, value_parser = parse_session_mode)]
+    session: Option<SessionMode>,
+    /// How long it lasts, such as 30m or 4h (max 8h)
+    #[arg(long, default_value = "15m", value_parser = parse_duration)]
+    ttl: Duration,
+    /// Your reference, such as a ticket number
+    #[arg(long)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct AuditArgs {
+    #[arg(long)]
+    server: Option<String>,
+    /// Part of the caller's label
+    #[arg(long)]
+    by: Option<String>,
+    /// planned, executed, blocked, failed, succeeded or expired
+    #[arg(long, value_parser = parse_outcome)]
+    outcome: Option<AuditOutcome>,
+    #[arg(long)]
+    session: Option<String>,
+    /// Only events from the last while, such as 30m, 4h or 7d
+    #[arg(long, value_parser = parse_duration)]
+    since: Option<Duration>,
+    /// Show at most this many of the newest events
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Keep printing new events (with --json, one per line)
+    #[arg(long)]
+    follow: bool,
+}
+
+fn parse_session_mode(value: &str) -> Result<SessionMode, String> {
+    from_name(value).ok_or_else(|| "must be restricted or unrestricted".to_string())
+}
+
+fn parse_outcome(value: &str) -> Result<AuditOutcome, String> {
+    from_name(value).ok_or_else(|| "is not an outcome".to_string())
+}
+
+fn from_name<T: for<'de> Deserialize<'de>>(value: &str) -> Option<T> {
+    serde_json::from_value(value.into()).ok()
+}
+
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    let split = value.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = value.split_at(split.unwrap_or(value.len()));
+    let seconds = match unit {
+        "s" | "" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => 0,
+    };
+    match number.parse::<u32>() {
+        Ok(number) if seconds > 0 => Ok(Duration::from_secs(u64::from(number) * seconds)),
+        _ => Err("must look like 90s, 30m, 4h or 7d".to_string()),
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+enum Failure {
+    Message(String),
+    Client(AgentSshError),
+}
+
+impl From<AgentSshError> for Failure {
+    fn from(error: AgentSshError) -> Self {
+        Self::Client(error)
+    }
+}
+
+impl From<BrokerError> for Failure {
+    fn from(error: BrokerError) -> Self {
+        Self::Client(error.into())
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && env::args_os().any(|arg| arg == "--json") {
+            let text = error.to_string();
+            let text = text.strip_prefix("error: ").unwrap_or(&text).trim_end();
+            print_json(&json!({ "error": text }));
+            process::exit(error.exit_code());
+        }
+        error.exit()
+    });
+    let json = cli.json;
+    match run(cli) {
         Ok(code) => code,
-        Err(message) => {
-            eprintln!("error: {message}");
+        Err(failure) => {
+            let (text, value) = match &failure {
+                Failure::Message(message) => (message.clone(), json!({ "error": message })),
+                Failure::Client(error) => (error.to_string(), error.to_json()),
+            };
+            if json {
+                out!("{value}");
+            } else {
+                err!("error: {text}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<ExitCode, String> {
-    let cli = Cli::parse();
-
-    // `init` runs before any config is loaded.
-    if let Command::Init(ref args) = cli.command {
-        return handle_init(args).map(|()| ExitCode::SUCCESS);
+fn run(cli: Cli) -> Result<ExitCode, Failure> {
+    let caller = Caller::detect();
+    if caller.is_agent()
+        && let Some(name) = operator_only(&cli.command)
+    {
+        return Err(format!("`{name}` is for the operator; run it with sudo as root").into());
+    }
+    if let Command::Init(args) = &cli.command {
+        return handle_init(args, cli.json);
     }
 
-    let config_path = resolve_config_path(cli.config)?;
-    let config = load_config(&config_path).map_err(|e| e.to_string())?;
-    let secret_env = build_secret_env(&config_path)?;
-    let broker =
-        Broker::from_config_with_secret_env(config, secret_env).map_err(|e| e.to_string())?;
-    let logger = broker.audit_logger();
+    let config_path = caller.config_path(cli.config)?;
+    let client = AgentSshClient::from_config_path(&config_path, caller.actor(&cli.actor))?;
+    let actor = client.actor().to_string();
+    let json = cli.json;
 
     match cli.command {
-        Command::Init(_) => unreachable!(),
+        Command::Init(_) => unreachable!("handled above"),
+        Command::Mcp => {
+            agent_ssh_mcp::serve(&client, io::stdin().lock(), io::stdout().lock())
+                .map_err(|error| format!("MCP connection failed: {error}"))?;
+        }
 
         Command::Config {
             command: ConfigCommand::Validate,
         } => {
-            logger
-                .append(&broker.config_validated_event(&cli.actor))
-                .map_err(|e| e.to_string())?;
-            println!("configuration is valid: {}", config_path.display());
-            println!("audit log: {}", broker.audit_log_path().display());
+            let broker = client.broker();
+            let event = broker.config_validated_event(&actor);
+            broker.audit_logger().append(&event)?;
+            let audit_log = broker.audit_log_path();
+            if json {
+                print_json(&json!({
+                    "valid": true,
+                    "config": config_path,
+                    "audit_log": audit_log,
+                    "isolated": caller.is_isolated(&config_path, audit_log),
+                }));
+            } else {
+                out!("configuration is valid: {}", config_path.display());
+                out!("audit log: {}", audit_log.display());
+                out!("{}", caller.isolation(&config_path, audit_log));
+            }
         }
 
         Command::Hosts {
-            command: HostsCommand::List,
+            command: HostsCommand::List { group },
         } => {
-            let hosts = record_outcome(&logger, broker.list_hosts(&cli.actor))?;
-            for host in hosts {
-                println!(
-                    "{}\tenvironment={}\tuser={}\trequires_approval={}",
-                    host.alias, host.environment, host.user, host.requires_approval
+            let hosts = client.list_hosts(group.as_deref())?;
+            if json {
+                print_json(&hosts);
+            } else {
+                for host in hosts {
+                    out!(
+                        "{}\tgroup={}\tenvironment={}\tuser={}\trequires_approval={}",
+                        host.alias,
+                        host.group.as_deref().unwrap_or("-"),
+                        host.environment,
+                        host.user,
+                        host.requires_approval
+                    );
+                }
+            }
+        }
+
+        Command::Hosts {
+            command: HostsCommand::Show { server },
+        } => {
+            let details = client.describe_server(&server)?;
+            if json {
+                print_json(&details);
+                return Ok(ExitCode::SUCCESS);
+            }
+            out!(
+                "{}  {}  {}",
+                details.host.alias,
+                details.host.environment,
+                details.host.user
+            );
+            for set in details.commands {
+                out!(
+                    "\ncommand set {} ({})  {}",
+                    set.name,
+                    approval_word(set.requires_approval),
+                    set.description.unwrap_or_default()
                 );
+                for rule in set.rules {
+                    out!("  {rule}");
+                }
+            }
+            for profile in details.profiles {
+                out!(
+                    "\nprofile {} ({})  {}",
+                    profile.name,
+                    approval_word(profile.requires_approval),
+                    profile.description.unwrap_or_default()
+                );
+                for (name, allowed) in profile.args {
+                    out!("  --arg {name}=<{}>", allowed.join("|"));
+                }
+            }
+            out!(
+                "\nother commands: {}",
+                if details.ask_unlisted {
+                    "each needs its own approval"
+                } else {
+                    "refused"
+                }
+            );
+            if details.allow_unrestricted_sessions {
+                out!("unrestricted sessions: each needs its own approval");
             }
         }
 
         Command::Profiles {
-            command: ProfilesCommand::List(args),
+            command: ProfilesCommand::List { server },
         } => {
-            let profiles = record_outcome(&logger, broker.list_profiles(&cli.actor, &args.server))?;
-            for profile in profiles {
-                println!(
-                    "{}\trequires_approval={}\tdescription={}",
-                    profile.name,
-                    profile.requires_approval,
-                    profile.description.unwrap_or_else(|| "-".to_string())
-                );
+            let profiles = client.describe_server(&server)?.profiles;
+            if json {
+                print_json(&profiles);
+            } else {
+                for profile in profiles {
+                    out!(
+                        "{}\trequires_approval={}\tdescription={}",
+                        profile.name,
+                        profile.requires_approval,
+                        profile.description.as_deref().unwrap_or("-")
+                    );
+                }
             }
         }
 
         Command::Run(args) => {
-            let named_args = parse_named_args(args.args)?;
-            let plan = record_outcome(
-                &logger,
-                broker.plan_run(RunRequest {
-                    actor: cli.actor.clone(),
-                    server_alias: args.server,
-                    profile: args.profile,
-                    args: named_args,
-                    approval_reference: args.approval,
-                }),
-            )?;
-
-            println!("server:           {}", plan.server_alias);
-            println!(
-                "target:           {}@{}:{}",
-                plan.user, plan.host, plan.port
-            );
-            println!("environment:      {}", plan.environment);
-            println!("profile:          {}", plan.profile);
-            println!("auth_method:      {}", plan.auth_method_label());
-            println!("signer:           {}", plan.signer);
-            println!("requires_approval:{}", plan.requires_approval);
-            println!("approval_provided:{}", plan.approval_provided);
-            println!("rendered_command: {}", plan.rendered_command);
-            println!("execution_mode:   {:?}", plan.execution_mode);
-            println!("audit_log:        {}", broker.audit_log_path().display());
-            println!();
-            println!("(Use `agent-ssh exec` to plan and run this command.)");
+            let plan = client.plan(&run_request(
+                &actor,
+                Target::Server(args.server),
+                args.action,
+            )?)?;
+            if json {
+                print_json(&plan);
+            } else {
+                out!("server:            {}", plan.server_alias);
+                out!(
+                    "target:            {}@{}:{}",
+                    plan.user,
+                    plan.host,
+                    plan.port
+                );
+                out!("environment:       {}", plan.environment);
+                out!("auth_method:       {}", plan.auth_method);
+                out!(
+                    "signer:            {}",
+                    plan.signer.as_deref().unwrap_or("-")
+                );
+                out!("command:           {}", plan.rendered_command);
+                out!("reason:            {}", plan.reason);
+                out!("requires_approval: {}", plan.requires_approval);
+                out!("\n(Permitted. Use `agent-ssh exec` to run it.)");
+            }
         }
 
-        Command::Exec(args) => {
-            let named_args = parse_named_args(args.args)?;
-
-            let request = RunRequest {
-                actor: cli.actor.clone(),
-                server_alias: args.server,
-                profile: args.profile,
-                args: named_args,
-                approval_reference: args.approval,
-            };
-
-            // If --dry-run: plan only, print the SSH command, exit without executing.
-            if args.dry_run {
-                let plan = record_outcome(&logger, broker.plan_run(request))?;
-                println!("dry-run: would execute the following SSH command:");
-                println!();
-                println!("  {}", describe_invocation(&plan));
-                println!();
-                println!("target:  {}@{}:{}", plan.user, plan.host, plan.port);
-                println!("command: {}", plan.rendered_command);
+        Command::Exec(ExecArgs { run, dry_run }) => {
+            let request = run_request(&actor, Target::Server(run.server), run.action)?;
+            if dry_run {
+                let plan = client.plan(&request)?;
+                let ssh = client.broker().describe(&plan);
+                if json {
+                    print_json(&json!({ "plan": plan, "ssh_command": ssh }));
+                } else {
+                    out!("dry-run: would execute the following SSH command:\n\n  {ssh}");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
-
-            // Live execution: plan then SSH.
-            let (plan_outcome, exec_outcome) = broker.run(request);
-
-            // Record both audit events; abort on write error.
-            logger
-                .append(&plan_outcome.audit_event)
-                .map_err(|e| e.to_string())?;
-            logger
-                .append(&exec_outcome.audit_event)
-                .map_err(|e| e.to_string())?;
-
-            // Surface planning errors.
-            let plan = plan_outcome.result.map_err(|e| e.to_string())?;
-
-            // Surface execution errors (ssh not found, spawn failure, etc.)
-            let output = exec_outcome.result.map_err(|e| e.to_string())?;
-
-            // Print the output the agent / human always needs to see.
-            print_exec_output(&plan, &output);
-
-            // Non-zero exit codes propagate back to the shell.
-            if output.exit_code != 0 {
-                return Ok(ExitCode::FAILURE);
-            }
+            return Ok(execute(&client, &request, json)?);
         }
 
         Command::Session { command } => match command {
             SessionCommand::Open(args) => {
-                let mode = parse_session_mode(&args.mode)?;
-                let sm = broker.session_manager();
-                let (result, event) = sm.open_session(agent_ssh_broker::OpenSessionRequest {
-                    actor: cli.actor.clone(),
-                    server_alias: args.server.clone(),
-                    mode,
+                let session = client.open_session(&OpenSessionRequest {
+                    actor,
+                    server_alias: args.server,
+                    mode: args.mode,
                     ttl_seconds: args.ttl,
                     idle_timeout_seconds: args.idle_timeout,
-                    approval_reference: args.approval.clone(),
-                });
-                logger.append(&event).map_err(|e| e.to_string())?;
-                let session = result.map_err(|e| e.to_string())?;
-                println!("{}", session.id);
-                eprintln!(
-                    "session opened: {} on {} (mode={}, ttl={}s, idle_timeout={}s)",
-                    session.id,
-                    session.server_alias,
-                    session.mode,
-                    session.ttl_seconds,
-                    session.idle_timeout_seconds,
-                );
-            }
-
-            SessionCommand::Exec(args) => {
-                let named_args = parse_named_args(args.args)?;
-                let sm = broker.session_manager();
-                let (result, event) = sm.exec_in_session(agent_ssh_broker::SessionExecRequest {
-                    actor: cli.actor.clone(),
-                    session_id: args.session.clone(),
-                    profile: args.profile.clone(),
-                    args: named_args,
-                    command: args.cmd.clone(),
-                });
-                logger.append(&event).map_err(|e| e.to_string())?;
-                let output = result.map_err(|e| e.to_string())?;
-                print_session_output(&args.session, &output);
-                if output.exit_code != 0 {
-                    return Ok(ExitCode::FAILURE);
+                    approval: args.approval,
+                })?;
+                if json {
+                    print_json(&session);
+                } else {
+                    out!("{}", session.id);
+                    err!(
+                        "session opened on {} (mode={}, ttl={}s, idle_timeout={}s)",
+                        session.server_alias,
+                        session.mode,
+                        session.ttl_seconds,
+                        session.idle_timeout_seconds,
+                    );
                 }
             }
-
-            SessionCommand::Close(args) => {
-                let sm = broker.session_manager();
-                let (result, event) = sm.close_session(&args.session, &cli.actor);
-                logger.append(&event).map_err(|e| e.to_string())?;
-                result.map_err(|e| e.to_string())?;
-                eprintln!("session closed: {}", args.session);
+            SessionCommand::Exec { session, action } => {
+                let request = run_request(&actor, Target::Session(session), action)?;
+                return Ok(execute(&client, &request, json)?);
             }
-
+            SessionCommand::Close { session } => {
+                client.close_session(&session)?;
+                if json {
+                    print_json(&json!({ "closed": session }));
+                } else {
+                    err!("session closed: {session}");
+                }
+            }
             SessionCommand::List => {
-                let sm = broker.session_manager();
-                let sessions = sm.list_sessions();
-                if sessions.is_empty() {
-                    println!("no open sessions");
+                let sessions = client.list_sessions()?;
+                if json {
+                    print_json(&sessions);
+                } else if sessions.is_empty() {
+                    out!("no open sessions");
                 } else {
                     for session in sessions {
-                        println!(
+                        out!(
                             "{}\tserver={}\tmode={}\tenvironment={}\tttl={}s",
                             session.id,
                             session.server_alias,
@@ -393,83 +578,186 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
         },
+
+        Command::Approval { command } => handle_approval(&client, command, json)?,
+
+        Command::Audit(args) => {
+            let path = client.broker().audit_log_path();
+            match show_audit(path, &args, json) {
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(format!("no audit log yet at {}", path.display()).into());
+                }
+                result => {
+                    result.map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+                }
+            }
+        }
     }
 
     Ok(ExitCode::SUCCESS)
 }
 
-// ── Output formatting ─────────────────────────────────────────────────────────
+/// The name of a command that a separated agent must not run.
+fn operator_only(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Approval { .. } => Some("approval"),
+        Command::Audit(_) => Some("audit"),
+        Command::Init(_) => Some("init"),
+        _ => None,
+    }
+}
 
-fn print_exec_output(plan: &agent_ssh_broker::RunPlan, output: &agent_ssh_broker::CommandOutput) {
-    // Header — always present so agents can parse the block reliably.
-    eprintln!(
-        "--- agent-ssh exec: {}  {}@{}:{}  profile={} ---",
-        plan.server_alias, plan.user, plan.host, plan.port, plan.profile
-    );
+// ── Isolation ─────────────────────────────────────────────────────────────────
 
-    // Stdout — always print, even if empty.
-    if output.stdout.is_empty() {
-        eprintln!("[stdout: empty]");
+/// Who is running this process.
+struct Caller {
+    is_root: bool,
+    /// Set by `sudo`, which the caller cannot prevent.
+    sudo_user: Option<String>,
+}
+
+impl Caller {
+    fn detect() -> Self {
+        Self {
+            is_root: rustix::process::geteuid().is_root(),
+            sudo_user: env::var("SUDO_USER").ok().filter(|user| !user.is_empty()),
+        }
+    }
+
+    /// An agent that `sudo` lets run only this program, as the broker's account.
+    fn is_agent(&self) -> bool {
+        !self.is_root && self.sudo_user.is_some()
+    }
+
+    fn actor(&self, label: &str) -> String {
+        match &self.sudo_user {
+            Some(user) => format!("{user}/{label}"),
+            None => label.to_string(),
+        }
+    }
+
+    fn config_path(&self, requested: Option<PathBuf>) -> Result<PathBuf, String> {
+        if self.is_agent() {
+            return match requested {
+                Some(_) => {
+                    Err("--config is not allowed here; the operator chose the config".into())
+                }
+                None => Ok(SYSTEM_CONFIG.into()),
+            };
+        }
+        let from_env = env::var("AGENT_SSH_CONFIG")
+            .ok()
+            .filter(|path| !path.trim().is_empty());
+        if let Some(path) = requested.or(from_env.map(PathBuf::from)) {
+            return Ok(path);
+        }
+        // Root never trusts a file from the current directory.
+        let default = if self.is_root {
+            SYSTEM_CONFIG
+        } else {
+            "agent-ssh.toml"
+        };
+        if Path::new(default).is_file() {
+            return Ok(default.into());
+        }
+        Err(format!(
+            "no config file found\n\
+             \x20 --config <path>, $AGENT_SSH_CONFIG, or {default}\n\
+             \x20 `agent-ssh init` writes a starter config\n\
+             \x20 if the broker has its own account, run it as: \
+             sudo -n -u agent-ssh /opt/agent-ssh/agent-ssh"
+        ))
+    }
+
+    fn is_isolated(&self, config_path: &Path, audit_log: &Path) -> bool {
+        // Root is the operator, so look at who owns the broker's data instead.
+        let has_account = || {
+            let data = audit_log.parent().and_then(|dir| fs::metadata(dir).ok());
+            data.is_some_and(|data| data.uid() != 0)
+        };
+        config_path == Path::new(SYSTEM_CONFIG)
+            && (self.is_agent() || (self.is_root && has_account()))
+    }
+
+    fn isolation(&self, config_path: &Path, audit_log: &Path) -> &'static str {
+        if self.is_isolated(config_path, audit_log) {
+            "isolation: the broker has its own account"
+        } else {
+            "isolation: NONE. The broker uses your own account, so an agent running as you can \
+             read its keys, approve its own requests, and edit its log. \
+             To separate them, run scripts/setup-isolation.sh"
+        }
+    }
+}
+
+// ── Running commands ──────────────────────────────────────────────────────────
+
+fn run_request(actor: &str, target: Target, args: ActionArgs) -> Result<RunRequest, String> {
+    let action = match (args.cmd, args.profile) {
+        (Some(command), _) => Action::Command(command),
+        (None, name) => Action::Profile {
+            name: name.unwrap_or_default(),
+            args: parse_named_args(args.args)?,
+        },
+    };
+    Ok(RunRequest {
+        actor: actor.to_string(),
+        target,
+        action,
+        approval: args.approval,
+    })
+}
+
+/// Run a command and exit with its exit code.
+fn execute(
+    client: &AgentSshClient,
+    request: &RunRequest,
+    json: bool,
+) -> Result<ExitCode, AgentSshError> {
+    let result = client.run(request)?;
+    if json {
+        print_json(&result);
     } else {
-        print!("{}", output.stdout);
-        // Ensure a trailing newline if the command didn't emit one.
-        if !output.stdout.ends_with('\n') {
-            println!();
-        }
+        let label = format!(
+            "{} {}",
+            result.plan.server_alias, result.plan.rendered_command
+        );
+        print_output(&label, &result.output);
     }
-
-    // Stderr — only print if non-empty.
-    if !output.stderr.is_empty() {
-        eprintln!("--- stderr ---");
-        eprint!("{}", output.stderr);
-        if !output.stderr.ends_with('\n') {
-            eprintln!();
-        }
-    }
-
-    eprintln!("--- exit {} ---", output.exit_code);
+    Ok(ExitCode::from(
+        u8::try_from(result.output.exit_code).unwrap_or(255),
+    ))
 }
 
-fn parse_session_mode(mode: &str) -> Result<agent_ssh_common::SessionMode, String> {
-    match mode {
-        "restricted" => Ok(agent_ssh_common::SessionMode::Restricted),
-        "unrestricted" => Ok(agent_ssh_common::SessionMode::Unrestricted),
-        other => Err(format!(
-            "invalid session mode '{other}'; must be 'restricted' or 'unrestricted'"
-        )),
-    }
-}
-
-fn print_session_output(session_id: &str, output: &agent_ssh_broker::CommandOutput) {
-    eprintln!("--- agent-ssh session exec: {} ---", session_id);
+/// Standard output carries only the remote output, so it can be piped.
+fn print_output(label: &str, output: &CommandOutput) {
+    err!("--- agent-ssh: {label} ---");
     if output.stdout.is_empty() {
-        eprintln!("[stdout: empty]");
+        err!("[stdout: empty]");
     } else {
-        print!("{}", output.stdout);
-        if !output.stdout.ends_with('\n') {
-            println!();
-        }
+        out!("{}", without_newline(&output.stdout));
     }
     if !output.stderr.is_empty() {
-        eprintln!("--- stderr ---");
-        eprint!("{}", output.stderr);
-        if !output.stderr.ends_with('\n') {
-            eprintln!();
-        }
+        err!("--- stderr ---\n{}", without_newline(&output.stderr));
     }
-    eprintln!("--- exit {} ---", output.exit_code);
+    err!("--- exit {} ---", output.exit_code);
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+fn without_newline(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
+}
 
-fn record_outcome<T>(
-    logger: &agent_ssh_broker::AuditLogger,
-    outcome: AuditedOutcome<T>,
-) -> Result<T, String> {
-    logger
-        .append(&outcome.audit_event)
-        .map_err(|e| e.to_string())?;
-    outcome.result.map_err(|e| e.to_string())
+fn print_json(value: &impl Serialize) {
+    out!("{}", json!(value));
+}
+
+fn approval_word(requires_approval: bool) -> &'static str {
+    if requires_approval {
+        "needs approval"
+    } else {
+        "allowed"
+    }
 }
 
 fn parse_named_args(raw_args: Vec<String>) -> Result<BTreeMap<String, String>, String> {
@@ -494,319 +782,262 @@ fn parse_named_args(raw_args: Vec<String>) -> Result<BTreeMap<String, String>, S
     Ok(parsed)
 }
 
-fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf, String> {
-    if let Some(path) = cli_path {
-        return Ok(path);
-    }
+// ── Approvals ─────────────────────────────────────────────────────────────────
 
-    if let Ok(path) = env::var("AGENT_SSH_CONFIG") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+fn handle_approval(
+    client: &AgentSshClient,
+    command: ApprovalCommand,
+    json: bool,
+) -> Result<(), Failure> {
+    let broker = client.broker();
+    match command {
+        ApprovalCommand::List => {
+            let (requests, grants) = (broker.approval_requests(), broker.approval_grants());
+            if json {
+                print_json(&json!({ "requests": requests, "approvals": grants }));
+            } else {
+                print_approvals(&requests, &grants);
+            }
+        }
+        ApprovalCommand::Grant(args) => {
+            let (servers, scope) = match &args.request {
+                Some(id) => {
+                    let request = (broker.approval_requests().into_iter())
+                        .find(|request| request.id == *id)
+                        .ok_or_else(|| BrokerError::ApprovalNotFound { id: id.clone() })?;
+                    (vec![request.server], request.scope)
+                }
+                None => {
+                    let scope = match (args.commands, args.profile, args.session) {
+                        (Some(name), _, _) => ApprovalScope::Commands(name),
+                        (_, Some(name), _) => ApprovalScope::Profile(name),
+                        (_, _, Some(mode)) => ApprovalScope::Session(mode),
+                        _ => return Err("say what to grant".to_string().into()),
+                    };
+                    let servers = match (args.server, args.group) {
+                        (Some(server), _) => vec![server],
+                        (None, group) => broker.servers_in_group(&group.unwrap_or_default()),
+                    };
+                    (servers, scope)
+                }
+            };
+            let ttl = u32::try_from(args.ttl.as_secs()).unwrap_or(u32::MAX);
+            let actor = client.actor();
+            let grant =
+                client.record(broker.grant_approval(actor, servers, scope, args.note, ttl))?;
+            if json {
+                print_json(&grant);
+            } else {
+                out!(
+                    "approved {}: {} on {} for {}",
+                    grant.id,
+                    grant.scope,
+                    grant.servers.join(", "),
+                    time_left(grant.expires_at_unix)
+                );
+            }
+        }
+        ApprovalCommand::Revoke { id } => {
+            let what = client.record(broker.revoke_approval(client.actor(), &id))?;
+            if json {
+                print_json(&json!({ "revoked": id }));
+            } else {
+                out!("revoked {id}: {what}");
+            }
         }
     }
-
-    let default_path = PathBuf::from("agent-ssh.toml");
-    if default_path.is_file() {
-        return Ok(default_path);
-    }
-
-    Err("no configuration file found\n\
-         Options:\n\
-         \x20 --config <path>        pass the path explicitly\n\
-         \x20 $AGENT_SSH_CONFIG      set the environment variable\n\
-         \x20 agent-ssh.toml         place a config in the current directory\n\
-         \n\
-         Run `agent-ssh init` to create a starter configuration."
-        .to_string())
+    Ok(())
 }
 
-fn build_secret_env(config_path: &Path) -> Result<BTreeMap<String, String>, String> {
-    let mut env_map = env::vars().collect::<BTreeMap<_, _>>();
-    let dotenv_path = resolve_dotenv_path(config_path);
-    if !dotenv_path.is_file() {
-        return Ok(env_map);
+fn print_approvals(requests: &[ApprovalRequest], grants: &[ApprovalGrant]) {
+    out!("waiting for you:");
+    for request in requests {
+        out!(
+            "  {}  {}  {}  (from {})",
+            request.id,
+            request.server,
+            request.scope,
+            printable(&request.actor)
+        );
     }
-
-    let source = fs::read_to_string(&dotenv_path).map_err(|error| {
-        format!(
-            "failed to read dotenv file at {}: {error}",
-            dotenv_path.display()
-        )
-    })?;
-    let dotenv_values = parse_dotenv(&source)?;
-
-    for (name, value) in dotenv_values {
-        env_map.entry(name).or_insert(value);
+    if requests.is_empty() {
+        out!("  none");
+    } else {
+        out!(
+            "  approve with: {} approval grant --request <id>",
+            operator_program()
+        );
     }
-
-    Ok(env_map)
+    out!("active approvals:");
+    for grant in grants {
+        out!(
+            "  {}  {}  {}  ({} left)",
+            grant.id,
+            grant.servers.join(", "),
+            grant.scope,
+            time_left(grant.expires_at_unix)
+        );
+    }
+    if grants.is_empty() {
+        out!("  none");
+    }
 }
 
-fn resolve_dotenv_path(config_path: &Path) -> PathBuf {
-    if let Ok(path) = env::var("AGENT_SSH_ENV_FILE") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+fn time_left(expires_at_unix: i64) -> String {
+    let seconds = (expires_at_unix - OffsetDateTime::now_utc().unix_timestamp()).max(0);
+    match seconds {
+        0..120 => format!("{seconds}s"),
+        120..7200 => format!("{}m", seconds / 60),
+        _ => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
     }
-
-    config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".env")
 }
 
-fn parse_dotenv(source: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut values = BTreeMap::new();
+// ── Audit log ─────────────────────────────────────────────────────────────────
 
-    for (index, raw_line) in source.lines().enumerate() {
-        let line_number = index + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let line = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-        let Some((name, raw_value)) = line.split_once('=') else {
-            return Err(format!(
-                "invalid .env line {line_number}: expected KEY=VALUE"
-            ));
-        };
-        let name = name.trim();
-        if !is_valid_env_var_name(name) {
-            return Err(format!(
-                "invalid .env line {line_number}: '{name}' is not a valid environment variable name"
-            ));
-        }
-
-        let value = normalize_dotenv_value(raw_value.trim())
-            .map_err(|reason| format!("invalid .env line {line_number}: {reason}"))?;
-        values.insert(name.to_string(), value);
-    }
-
-    Ok(values)
-}
-
-fn normalize_dotenv_value(value: &str) -> Result<String, String> {
-    if value.is_empty() {
-        return Ok(String::new());
-    }
-
-    if (value.starts_with('"') && value.ends_with('"'))
-        || (value.starts_with('\'') && value.ends_with('\''))
-    {
-        if value.len() < 2 {
-            return Err("quoted values must be balanced".to_string());
-        }
-        return Ok(value[1..value.len() - 1].to_string());
-    }
-
-    if value.starts_with('"')
-        || value.starts_with('\'')
-        || value.ends_with('"')
-        || value.ends_with('\'')
-    {
-        return Err("quoted values must start and end with the same quote".to_string());
-    }
-
-    Ok(value.to_string())
-}
-
-fn is_valid_env_var_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
+fn show_audit(path: &Path, args: &AuditArgs, json: bool) -> io::Result<()> {
+    let filter = AuditFilter {
+        server: args.server.clone(),
+        actor: args.by.clone(),
+        outcome: args.outcome,
+        session: args.session.clone(),
+        since: (args.since)
+            .and_then(|since| OffsetDateTime::now_utc().checked_sub(since.try_into().ok()?)),
     };
-
-    if !matches!(first, 'A'..='Z' | 'a'..='z' | '_') {
-        return false;
+    let mut out = io::stdout().lock();
+    let mut reader = AuditReader::open(path)?;
+    let mut newest = VecDeque::new();
+    while let Some(event) = reader.next_event()? {
+        if filter.matches(&event) {
+            newest.push_back(event);
+            if newest.len() > args.limit {
+                newest.pop_front();
+            }
+        }
     }
+    if json && !args.follow {
+        writeln!(out, "{}", json!(newest))?;
+    } else {
+        for event in &newest {
+            write_event(&mut out, event, json)?;
+        }
+    }
+    if reader.unreadable > 0 {
+        err!("note: {} unreadable lines were skipped", reader.unreadable);
+    }
+    if !args.follow {
+        return Ok(());
+    }
+    // shortcut: keeps reading the same file, so restart it after the log is rotated.
+    loop {
+        out.flush()?;
+        thread::sleep(FOLLOW_INTERVAL);
+        while let Some(event) = reader.next_event()? {
+            if filter.matches(&event) {
+                write_event(&mut out, &event, json)?;
+            }
+        }
+    }
+}
 
-    chars.all(|char| matches!(char, 'A'..='Z' | 'a'..='z' | '0'..='9' | '_'))
+fn write_event(out: &mut impl Write, event: &AuditEvent, json: bool) -> io::Result<()> {
+    if json {
+        return writeln!(out, "{}", json!(event));
+    }
+    let name = |value: Value| value.as_str().unwrap_or_default().to_string();
+    let mut line = format!(
+        "{}  {:<9}  {:<15}  {}  {}",
+        event.occurred_at.get(..19).unwrap_or(&event.occurred_at),
+        name(json!(event.outcome)),
+        name(json!(event.action)),
+        event.server_alias.as_deref().unwrap_or("-"),
+        event.actor,
+    );
+    if let Some(command) = &event.rendered_command {
+        line.push_str(&format!("  $ {command}"));
+    }
+    line.push_str(&format!("  ({})", event.message));
+    if let Some(approval) = &event.approval_reference {
+        line.push_str(&format!("  approval={approval}"));
+    }
+    writeln!(out, "{}", printable(&line))
 }
 
 // ── init subcommand ───────────────────────────────────────────────────────────
 
-/// Starter configuration written by `agent-ssh init`.
-const STARTER_CONFIG: &str = r#"# agent-ssh.toml — generated by `agent-ssh init`
-#
-# Edit the values marked <CHANGE ME> then run:
-#   agent-ssh config validate
-#
-# Quick-start:
-#   1. Fill in your server host / user below.
-#   2. Run:  agent-ssh config validate
-#   3. Run:  agent-ssh exec --server my-server --profile disk
-
-# ── Broker settings ───────────────────────────────────────────────────────────
-
-[broker]
-# How long (seconds) a certificate-backed SSH session stays valid.
-# Keep this short; 120 s (2 min) is a safe default.
-cert_ttl_seconds = 120
-
-# All broker decisions are appended here in JSONL format.
-audit_log_path = "./data/audit.jsonl"
-
-# Name of the signer used by default (must match a [signers.*] entry below).
-default_signer = "step_ca"
-
-# ── Signers ───────────────────────────────────────────────────────────────────
-# A signer issues short-lived SSH certificates.  "step-ca" (smallstep) is the
-# most common choice.
-
-[signers.step_ca]
-kind       = "step-ca"
-ca_url     = "https://ca.internal.example"   # <CHANGE ME>
-provisioner = "agent-ssh"
-subject    = "agent-ssh-broker"
-
-# ── Servers ───────────────────────────────────────────────────────────────────
-# Each entry is a named SSH target.  Callers use the alias (e.g. "my-server");
-# the actual host / port / credentials are never exposed to them.
-
-# Example: certificate-authenticated server (default auth_method).
-[servers.my-server]                           # <CHANGE ME: alias>
-host        = "10.0.1.10"                    # <CHANGE ME: IP or hostname>
-port        = 22
-user        = "deploy"                        # <CHANGE ME: SSH username>
-environment = "staging"                       # <CHANGE ME: staging | production | …>
-allowed_profiles = ["logs", "disk"]
-
-# Example: approval-required production server.
-# [servers.prod-web]
-# host        = "10.0.10.21"                 # <CHANGE ME>
-# port        = 22
-# user        = "deploy"                     # <CHANGE ME>
-# environment = "production"
-# allowed_profiles = ["logs"]
-# requires_approval = true                   # caller must pass --approval <ref>
-# allow_unrestricted_sessions = true         # optional: reuse one broker-held SSH connection for arbitrary commands
-#
-# Example: legacy password compatibility server. The password itself must NOT
-# live in TOML or .env. Instead, store an opaque reference in a sibling .env:
-#   AGENT_SSH_LEGACY_WEB_PASSWORD_REF=os_keychain:agent-ssh:legacy-web
-#
-# [servers.legacy-web]
-# host        = "10.0.20.5"
-# port        = 22
-# user        = "deploy"
-# environment = "migration"
-# allowed_profiles = ["logs"]
-# auth_method = "legacy_password"
-# password_secret_ref_env_var = "AGENT_SSH_LEGACY_WEB_PASSWORD_REF"
-# legacy_password_acknowledged = true
-# fail2ban_allowlist_confirmed = true
-
-# ── Profiles ──────────────────────────────────────────────────────────────────
-# Profiles define the exact commands callers are allowed to run.
-# Templates use {{placeholder}} tokens filled in at request time.
-# Shell metacharacters (|  ;  >  `  $  &) are FORBIDDEN in templates.
-
-[profiles.logs]
-description = "Tail systemd service logs"
-template    = "journalctl -u {{service}} --since {{since}} --no-pager"
-
-[profiles.disk]
-description = "Show disk usage"
-template    = "df -h"
-
-# [profiles.ps]
-# description = "List running processes"
-# template    = "ps aux"
-
-# Operational note:
-# agent-ssh uses publickey-only non-interactive SSH and will not fall back to
-# passwords or keyboard-interactive prompts. If your infrastructure uses
-# fail2ban and routes broker traffic through fixed egress IPs, allowlist those
-# IPs/CIDRs in fail2ban's ignoreip setting on the remote hosts.
-"#;
-
-fn handle_init(args: &InitArgs) -> Result<(), String> {
+fn handle_init(args: &InitArgs, json: bool) -> Result<ExitCode, Failure> {
     if args.output.exists() && !args.force {
         return Err(format!(
-            "{} already exists — use --force to overwrite",
+            "{} already exists; use --force to overwrite",
             args.output.display()
-        ));
+        )
+        .into());
     }
-
     fs::write(&args.output, STARTER_CONFIG)
         .map_err(|e| format!("failed to write {}: {e}", args.output.display()))?;
 
-    println!("created: {}", args.output.display());
-    println!();
-    println!("next steps:");
-    println!(
-        "  1. Edit {} — fill in your server host, user, and environment",
-        args.output.display()
-    );
-    println!(
-        "  2. agent-ssh config validate --config {}",
-        args.output.display()
-    );
-    println!(
-        "  3. agent-ssh exec --config {} --server my-server --profile disk",
-        args.output.display()
-    );
-
-    Ok(())
+    let path = args.output.display();
+    if json {
+        print_json(&json!({ "created": args.output }));
+    } else {
+        out!("created: {path}\n\nnext steps:");
+        out!("  1. Edit {path}: fill in the values marked CHANGE ME");
+        out!("  2. agent-ssh config validate --config {path}");
+        out!("  3. agent-ssh exec --config {path} --server my-server --cmd \"df -h\"");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use agent_ssh_broker::Broker;
+    use agent_ssh_common::parse_config;
+    use clap::CommandFactory;
 
-    use tempfile::tempdir;
-
-    use super::{build_secret_env, parse_dotenv};
+    use super::*;
 
     #[test]
-    fn parse_dotenv_accepts_export_and_quotes() {
-        let parsed = parse_dotenv(
-            r#"
-# comment
-export AGENT_SSH_PASSWORD_REF="os_keychain:agent-ssh:legacy-web"
-PLAIN_REF='os_keychain:agent-ssh:legacy-db'
-"#,
-        )
-        .expect(".env should parse");
-
-        assert_eq!(
-            parsed.get("AGENT_SSH_PASSWORD_REF").map(String::as_str),
-            Some("os_keychain:agent-ssh:legacy-web")
-        );
-        assert_eq!(
-            parsed.get("PLAIN_REF").map(String::as_str),
-            Some("os_keychain:agent-ssh:legacy-db")
-        );
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 
     #[test]
-    fn parse_dotenv_rejects_invalid_env_var_names() {
-        let error = parse_dotenv("BAD-NAME=value").expect_err("bad env var name must fail");
-        assert!(error.contains("not a valid environment variable name"));
+    fn shipped_configs_load() {
+        let example = include_str!("../../../configs/agent-ssh.example.toml");
+        for source in [STARTER_CONFIG, example] {
+            let config = parse_config(source).expect("shipped config");
+            Broker::from_config(config).expect("shipped rules");
+        }
     }
 
     #[test]
-    fn build_secret_env_reads_sibling_dotenv() {
-        let tempdir = tempdir().expect("tempdir");
-        let config_path = tempdir.path().join("agent-ssh.toml");
-        let dotenv_path = tempdir.path().join(".env");
-        fs::write(&config_path, "# config placeholder").expect("config");
-        fs::write(
-            &dotenv_path,
-            "AGENT_SSH_LEGACY_DB_PASSWORD_REF=os_keychain:agent-ssh:legacy-db\n",
-        )
-        .expect("dotenv");
+    fn durations() {
+        assert_eq!(parse_duration("4h"), Ok(Duration::from_secs(14400)));
+        assert_eq!(parse_duration("90"), Ok(Duration::from_secs(90)));
+        for bad in ["", "h", "4w", "-1h", "1.5h", "99999999999s"] {
+            parse_duration(bad).expect_err(bad);
+        }
+    }
 
-        let env_map = build_secret_env(&config_path).expect("secret env");
-
-        assert_eq!(
-            env_map
-                .get("AGENT_SSH_LEGACY_DB_PASSWORD_REF")
-                .map(String::as_str),
-            Some("os_keychain:agent-ssh:legacy-db")
-        );
+    #[test]
+    fn separated_agent_cannot_choose_the_config_or_use_operator_commands() {
+        let agent = Caller {
+            is_root: false,
+            sudo_user: Some("sam".to_string()),
+        };
+        assert!(agent.is_agent());
+        agent
+            .config_path(Some("mine.toml".into()))
+            .expect_err("own config");
+        assert_eq!(agent.config_path(None), Ok(SYSTEM_CONFIG.into()));
+        assert_eq!(agent.actor("bot"), "sam/bot");
+        for args in [&["approval", "list"][..], &["audit"], &["init"]] {
+            let cli = Cli::parse_from([&["agent-ssh"], args].concat());
+            assert!(operator_only(&cli.command).is_some(), "{args:?}");
+        }
+        let operator = Caller {
+            is_root: true,
+            sudo_user: Some("sam".to_string()),
+        };
+        assert!(!operator.is_agent());
     }
 }

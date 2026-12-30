@@ -1,16 +1,20 @@
+mod approval;
 mod audit;
+mod command;
 mod error;
-pub mod executor;
+mod executor;
+mod files;
 mod planner;
 mod render;
-pub mod session;
+mod session;
 mod signer;
 
-pub use audit::AuditLogger;
-pub use error::BrokerError;
-pub use executor::{CommandOutput, describe_invocation, execute_plan};
+pub use approval::{ApprovalGrant, ApprovalRequest, ApprovalScope, printable};
+pub use audit::{AuditFilter, AuditLogger, AuditReader};
+pub use error::{BrokerError, operator_program};
+pub use executor::CommandOutput;
 pub use planner::{
-    AuditedOutcome, Broker, ExecutionMode, HostSummary, ProfileSummary, RunPlan, RunRequest,
+    Action, AuditedOutcome, Broker, CommandSetSummary, HostSummary, ProfileSummary, RunPlan,
+    RunRequest, ServerDetails, Target,
 };
-pub use session::{OpenSessionRequest, SessionExecRequest, SessionManager};
-pub use signer::{SignedSessionMaterial, Signer, SignerFailure, SigningRequest};
+pub use session::OpenSessionRequest;

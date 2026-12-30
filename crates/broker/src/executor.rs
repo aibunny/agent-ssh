@@ -1,33 +1,59 @@
-/// SSH command execution.
-///
-/// Takes an already-validated, already-rendered [`RunPlan`] and executes it via
-/// the system `ssh` binary. Certificate auth remains the secure default.
-/// Legacy password auth is supported only through an explicit compatibility
-/// mode that uses a broker-managed askpass helper and never places plaintext
-/// password material into config files, CLI args, or audit output.
+//! SSH command execution through the system `ssh` binary.
+//!
+//! [`Connection`] owns the temporary files one connection needs: the key and
+//! certificate, the pinned host key, or the askpass helper. They are deleted
+//! when it is dropped.
+
 use std::{
     collections::BTreeMap,
     fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
-use agent_ssh_common::{AuthMethod, LegacyPasswordConfig, ServerConfig};
+use agent_ssh_common::{AuthMethod, Config, ServerConfig, SessionRecord};
+use serde::Serialize;
 use tempfile::{Builder, TempDir};
 
-use crate::{BrokerError, planner::RunPlan};
+use crate::{BrokerError, signer};
+
+/// Maximum bytes kept from each output stream. The rest is read and dropped.
+const MAX_OUTPUT_BYTES: usize = 1_048_576;
+/// Exit code reported when the broker stops waiting, as in coreutils `timeout`.
+const TIMEOUT_EXIT_CODE: i32 = 124;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How long to read what is left in the pipes after the process exits.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+const ASKPASS_FILE: &str = "askpass.sh";
+const KNOWN_HOSTS_FILE: &str = "known_hosts";
 
 /// Output captured from a completed remote command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CommandOutput {
     /// Standard output from the remote command (UTF-8, lossy).
     pub stdout: String,
     /// Standard error from the remote command (UTF-8, lossy).
     pub stderr: String,
-    /// Exit code of the remote command, or -1 if it was killed by a signal.
+    /// Exit code of the remote command, -1 if a signal killed it, 124 on timeout.
     pub exit_code: i32,
+    pub timed_out: bool,
+}
+
+impl CommandOutput {
+    /// Audit message for this result.
+    pub(crate) fn summary(&self) -> String {
+        if self.timed_out {
+            "command timed out".to_string()
+        } else {
+            format!("command completed with exit code {}", self.exit_code)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,99 +62,316 @@ struct SecretReference {
     account: String,
 }
 
-struct AskpassHelper {
-    _tempdir: TempDir,
-    script_path: PathBuf,
+pub(crate) struct Connection {
+    dir: TempDir,
+    options: Vec<String>,
+    askpass: bool,
 }
 
-/// Execute the SSH command described by `plan` and return captured output.
-///
-/// Both stdout and stderr are captured and returned; neither is streamed to the
-/// terminal. This ensures that every byte of output is available to the caller
-/// (agent or human) without interleaving.
-pub fn execute_plan(
-    plan: &RunPlan,
+impl Connection {
+    /// Obtain credentials and write the files `ssh` needs to reach `server`.
+    pub fn prepare(
+        config: &Config,
+        server_alias: &str,
+        server: &ServerConfig,
+        secret_env: &BTreeMap<String, String>,
+    ) -> Result<Self, BrokerError> {
+        let files_error = |source| BrokerError::ConnectionFiles { source };
+        let dir = Builder::new()
+            .prefix("agent-ssh-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(files_error)?;
+
+        match server.auth_method {
+            AuthMethod::Certificate => {
+                let name = config.signer_name(server).unwrap_or_default();
+                let signer = config
+                    .signers
+                    .get(name)
+                    .ok_or_else(|| BrokerError::SignerFailed {
+                        name: name.to_string(),
+                        reason: "signer is not configured".to_string(),
+                    })?;
+                signer::issue(
+                    name,
+                    signer,
+                    server_alias,
+                    &server.user,
+                    config.broker.cert_ttl_seconds,
+                    dir.path(),
+                )?;
+            }
+            AuthMethod::Key => {}
+            AuthMethod::LegacyPassword => {
+                let secret_ref = legacy_secret_reference(server_alias, server, secret_env)?;
+                write_askpass_script(&dir.path().join(ASKPASS_FILE), &secret_ref)?;
+            }
+        }
+
+        if let Some(key) = &server.host_key {
+            let host = match server.port {
+                22 => server.host.clone(),
+                port => format!("[{}]:{port}", server.host),
+            };
+            fs::write(dir.path().join(KNOWN_HOSTS_FILE), format!("{host} {key}\n"))
+                .map_err(files_error)?;
+        }
+
+        Ok(Self {
+            options: ssh_options(server, dir.path()),
+            askpass: server.auth_method == AuthMethod::LegacyPassword,
+            dir,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// An `ssh` command with this connection's options. The caller adds the target.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new("ssh");
+        command.args(&self.options);
+        if self.askpass {
+            command
+                .env("SSH_ASKPASS", self.dir.path().join(ASKPASS_FILE))
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("DISPLAY", "agent-ssh:0");
+        }
+        command
+    }
+}
+
+/// Run one command on `server` over its own connection.
+pub(crate) fn execute(
+    connection: &Connection,
     server: &ServerConfig,
-    secret_env: &BTreeMap<String, String>,
+    rendered_command: &str,
+    timeout: Duration,
 ) -> Result<CommandOutput, BrokerError> {
-    match plan.auth_method {
-        AuthMethod::Certificate => execute_with_certificate(plan),
-        AuthMethod::LegacyPassword => {
-            let legacy_password = server.legacy_password.as_ref().ok_or_else(|| {
-                BrokerError::LegacyPasswordConfigMissing {
-                    server: plan.server_alias.clone(),
-                }
-            })?;
-            execute_with_legacy_password(plan, legacy_password, secret_env)
-        }
-    }
+    let mut command = connection.command();
+    command
+        .args(["-o", "ControlPath=none", "-p", &server.port.to_string()])
+        .arg(target(server))
+        .arg(rendered_command);
+    run_captured(&mut command, timeout).map_err(map_ssh_spawn_error)
 }
 
-/// Return a human-readable description of the SSH command that *would* be run,
-/// without actually running it. Useful for `--dry-run`.
-pub fn describe_invocation(plan: &RunPlan) -> String {
-    match plan.auth_method {
-        AuthMethod::Certificate => {
-            let args = cert_ssh_args(plan);
-            format!("ssh {}", args.join(" "))
-        }
-        AuthMethod::LegacyPassword => {
-            let args = legacy_password_ssh_args(plan);
-            format!(
-                "env SSH_ASKPASS=<broker-managed> SSH_ASKPASS_REQUIRE=force DISPLAY=agent-ssh:0 ssh {}",
-                args.join(" ")
-            )
-        }
-    }
-}
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-fn execute_with_certificate(plan: &RunPlan) -> Result<CommandOutput, BrokerError> {
-    let output = Command::new("ssh")
-        .args(cert_ssh_args(plan))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(map_ssh_spawn_error)?;
-
-    Ok(command_output_from_process(output))
-}
-
-fn execute_with_legacy_password(
-    plan: &RunPlan,
-    legacy_password: &LegacyPasswordConfig,
-    secret_env: &BTreeMap<String, String>,
+/// Run one command over an open session's connection.
+pub(crate) fn execute_in_session(
+    session: &SessionRecord,
+    rendered_command: &str,
+    timeout: Duration,
 ) -> Result<CommandOutput, BrokerError> {
-    let secret_ref_value = secret_env
-        .get(legacy_password.secret_ref_env_var.as_str())
-        .ok_or_else(|| BrokerError::LegacyPasswordSecretRefMissing {
-            server: plan.server_alias.clone(),
-            env_var: legacy_password.secret_ref_env_var.clone(),
-        })?;
-    let secret_ref = parse_secret_reference(&plan.server_alias, secret_ref_value)?;
-    let helper = create_askpass_helper(&secret_ref)?;
-
-    let output = Command::new("ssh")
-        .args(legacy_password_ssh_args(plan))
-        .env("SSH_ASKPASS", helper.script_path())
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env("DISPLAY", "agent-ssh:0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(map_ssh_spawn_error)?;
-
-    Ok(command_output_from_process(output))
+    let mut command = Command::new("ssh");
+    command
+        .arg("-o")
+        .arg(format!("ControlPath={}", session.control_socket_path))
+        // If the shared connection is gone, fail. Without this, `ssh` would open
+        // a new one with whatever keys the account has.
+        .args(["-o", "ControlMaster=no", "-o", "ProxyCommand=false"])
+        .args(["-o", "BatchMode=yes", "-o", "ForwardAgent=no"])
+        .args(["-o", "ForwardX11=no", "agent-ssh", rendered_command]);
+    run_captured(&mut command, timeout).map_err(map_ssh_spawn_error)
 }
 
-fn command_output_from_process(output: std::process::Output) -> CommandOutput {
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(-1),
+/// Send `check` or `exit` to a session's connection. False if it is gone.
+pub(crate) fn control(session: &SessionRecord, request: &str) -> bool {
+    Command::new("ssh")
+        .args(["-O", request, "-o"])
+        .arg(format!("ControlPath={}", session.control_socket_path))
+        .arg("agent-ssh")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The SSH command that would run, for `--dry-run`. Issues no credentials.
+pub(crate) fn describe(server: &ServerConfig, rendered_command: &str) -> String {
+    let prefix = match server.auth_method {
+        AuthMethod::LegacyPassword => {
+            "env SSH_ASKPASS=<broker-managed> SSH_ASKPASS_REQUIRE=force DISPLAY=agent-ssh:0 "
+        }
+        AuthMethod::Certificate | AuthMethod::Key => "",
+    };
+    format!(
+        "{prefix}ssh {} -o ControlPath=none -p {} {} {rendered_command}",
+        ssh_options(server, Path::new("<temporary>")).join(" "),
+        server.port,
+        target(server),
+    )
+}
+
+fn target(server: &ServerConfig) -> String {
+    format!("{}@{}", server.user, server.host)
+}
+
+/// Options shared by one-off commands and session masters.
+fn ssh_options(server: &ServerConfig, dir: &Path) -> Vec<String> {
+    let mut options: Vec<String> = [
+        "ConnectTimeout=30",
+        "ServerAliveInterval=30",
+        "ServerAliveCountMax=3",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "PermitLocalCommand=no",
+        "KbdInteractiveAuthentication=no",
+    ]
+    .map(String::from)
+    .into();
+    let file = |name: &str| dir.join(name).display().to_string();
+
+    options.extend(
+        match server.auth_method {
+            // One password attempt through askpass.
+            AuthMethod::LegacyPassword => [
+                "BatchMode=no",
+                "PreferredAuthentications=password",
+                "PasswordAuthentication=yes",
+                "PubkeyAuthentication=no",
+                "NumberOfPasswordPrompts=1",
+            ],
+            // Fail at once if no key or certificate is accepted.
+            AuthMethod::Certificate | AuthMethod::Key => [
+                "BatchMode=yes",
+                "PreferredAuthentications=publickey",
+                "PubkeyAuthentication=yes",
+                "PasswordAuthentication=no",
+                "NumberOfPasswordPrompts=0",
+            ],
+        }
+        .map(String::from),
+    );
+    if server.auth_method != AuthMethod::LegacyPassword {
+        options.push("IdentitiesOnly=yes".to_string());
+    }
+    if server.auth_method == AuthMethod::Certificate {
+        options.extend([
+            "IdentityAgent=none".to_string(),
+            // `ssh` also loads `id-cert.pub` from beside it. Naming that file with
+            // CertificateFile fails here, because plain keys are not accepted below.
+            format!("IdentityFile={}", file(signer::KEY_FILE)),
+            // Never fall back to a plain key from the account's ssh_config.
+            // This older option name works on every supported OpenSSH.
+            "PubkeyAcceptedKeyTypes=ssh-ed25519-cert-v01@openssh.com".to_string(),
+        ]);
+    }
+    if server.host_key.is_some() {
+        options.extend([
+            "StrictHostKeyChecking=yes".to_string(),
+            format!("UserKnownHostsFile={}", file(KNOWN_HOSTS_FILE)),
+            "GlobalKnownHostsFile=/dev/null".to_string(),
+        ]);
+    } else {
+        // Accept a new host key; reject a changed one.
+        options.push("StrictHostKeyChecking=accept-new".to_string());
+    }
+
+    options
+        .into_iter()
+        .flat_map(|option| ["-o".to_string(), option])
+        .collect()
+}
+
+/// Run `command` with no stdin, bounded output, and a deadline.
+pub(crate) fn run_captured(command: &mut Command, timeout: Duration) -> io::Result<CommandOutput> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().map(Capture::start);
+    let stderr = child.stderr.take().map(Capture::start);
+    let mut deadline = Instant::now() + timeout;
+    let mut exited = false;
+
+    let status = loop {
+        let status = child.try_wait()?;
+        if status.is_some()
+            && [&stdout, &stderr]
+                .into_iter()
+                .flatten()
+                .all(Capture::is_done)
+        {
+            break status;
+        }
+        if status.is_some() && !exited {
+            exited = true;
+            deadline = deadline.min(Instant::now() + PIPE_GRACE);
+        }
+        // Do not join the readers: a grandchild may still hold the pipes.
+        if Instant::now() >= deadline {
+            if status.is_none() {
+                let _ = child.kill();
+                child.wait()?;
+            }
+            break status;
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+
+    let text = |capture: Option<Capture>| capture.map(|c| c.text()).unwrap_or_default();
+    let mut output = CommandOutput {
+        stdout: text(stdout),
+        stderr: text(stderr),
+        exit_code: status.map_or(TIMEOUT_EXIT_CODE, |status| status.code().unwrap_or(-1)),
+        timed_out: status.is_none(),
+    };
+    if output.timed_out {
+        output.stderr.push_str(&format!(
+            "\n[agent-ssh stopped waiting after {}s]\n",
+            timeout.as_secs()
+        ));
+    }
+    Ok(output)
+}
+
+/// Reads a stream on its own thread, keeping at most [`MAX_OUTPUT_BYTES`].
+struct Capture {
+    kept: Arc<Mutex<(Vec<u8>, bool)>>,
+    reader: JoinHandle<()>,
+}
+
+impl Capture {
+    fn start(mut stream: impl Read + Send + 'static) -> Self {
+        let kept = Arc::new(Mutex::new((Vec::new(), false)));
+        let shared = Arc::clone(&kept);
+        let reader = thread::spawn(move || {
+            let mut chunk = [0; 8192];
+            loop {
+                let count = match stream.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(count) => count,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                };
+                let mut kept = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = MAX_OUTPUT_BYTES - kept.0.len();
+                kept.0.extend_from_slice(&chunk[..count.min(room)]);
+                kept.1 |= count > room;
+            }
+        });
+        Self { kept, reader }
+    }
+
+    fn is_done(&self) -> bool {
+        self.reader.is_finished()
+    }
+
+    fn text(&self) -> String {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut text = String::from_utf8_lossy(&kept.0).into_owned();
+        if kept.1 {
+            text.push_str("\n[output truncated]\n");
+        }
+        text
     }
 }
 
-fn map_ssh_spawn_error(error: std::io::Error) -> BrokerError {
+pub(crate) fn map_ssh_spawn_error(error: io::Error) -> BrokerError {
     if error.kind() == ErrorKind::NotFound {
         BrokerError::SshNotFound
     } else {
@@ -136,61 +379,23 @@ fn map_ssh_spawn_error(error: std::io::Error) -> BrokerError {
     }
 }
 
-/// SSH arguments for certificate-authenticated sessions.
-fn cert_ssh_args(plan: &RunPlan) -> Vec<String> {
-    vec![
-        // No interactive prompts — fail fast if no key/cert is available.
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        "PreferredAuthentications=publickey".to_string(),
-        "-o".to_string(),
-        "PubkeyAuthentication=yes".to_string(),
-        "-o".to_string(),
-        "PasswordAuthentication=no".to_string(),
-        "-o".to_string(),
-        "KbdInteractiveAuthentication=no".to_string(),
-        "-o".to_string(),
-        "NumberOfPasswordPrompts=0".to_string(),
-        "-o".to_string(),
-        "IdentitiesOnly=yes".to_string(),
-        "-o".to_string(),
-        "ConnectTimeout=30".to_string(),
-        // Accept new host keys silently; reject changed ones (MITM protection).
-        "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
-        "-p".to_string(),
-        plan.port.to_string(),
-        format!("{}@{}", plan.user, plan.host),
-        plan.rendered_command.clone(),
-    ]
-}
-
-fn legacy_password_ssh_args(plan: &RunPlan) -> Vec<String> {
-    vec![
-        // Legacy compatibility mode still remains non-interactive from the
-        // caller perspective, but asks ssh to use password auth via askpass.
-        "-o".to_string(),
-        "BatchMode=no".to_string(),
-        "-o".to_string(),
-        "PreferredAuthentications=password".to_string(),
-        "-o".to_string(),
-        "PasswordAuthentication=yes".to_string(),
-        "-o".to_string(),
-        "PubkeyAuthentication=no".to_string(),
-        "-o".to_string(),
-        "KbdInteractiveAuthentication=no".to_string(),
-        "-o".to_string(),
-        "NumberOfPasswordPrompts=1".to_string(),
-        "-o".to_string(),
-        "ConnectTimeout=30".to_string(),
-        "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
-        "-p".to_string(),
-        plan.port.to_string(),
-        format!("{}@{}", plan.user, plan.host),
-        plan.rendered_command.clone(),
-    ]
+fn legacy_secret_reference(
+    server_alias: &str,
+    server: &ServerConfig,
+    secret_env: &BTreeMap<String, String>,
+) -> Result<SecretReference, BrokerError> {
+    let legacy = server.legacy_password.as_ref().ok_or_else(|| {
+        BrokerError::LegacyPasswordConfigMissing {
+            server: server_alias.to_string(),
+        }
+    })?;
+    let value = secret_env.get(&legacy.secret_ref_env_var).ok_or_else(|| {
+        BrokerError::LegacyPasswordSecretRefMissing {
+            server: server_alias.to_string(),
+            env_var: legacy.secret_ref_env_var.clone(),
+        }
+    })?;
+    parse_secret_reference(server_alias, value)
 }
 
 fn parse_secret_reference(server_alias: &str, value: &str) -> Result<SecretReference, BrokerError> {
@@ -263,20 +468,6 @@ fn is_safe_secret_reference_component(value: &str) -> bool {
             .all(|char| matches!(char, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-'))
 }
 
-fn create_askpass_helper(secret_ref: &SecretReference) -> Result<AskpassHelper, BrokerError> {
-    let tempdir = Builder::new()
-        .prefix("agent-ssh-askpass")
-        .tempdir()
-        .map_err(|source| BrokerError::LegacyPasswordAskpassIo { source })?;
-    let script_path = tempdir.path().join("askpass.sh");
-    write_askpass_script(&script_path, secret_ref)?;
-
-    Ok(AskpassHelper {
-        _tempdir: tempdir,
-        script_path,
-    })
-}
-
 fn write_askpass_script(path: &Path, secret_ref: &SecretReference) -> Result<(), BrokerError> {
     let script_body = askpass_script_body(secret_ref)?;
     let mut file =
@@ -313,20 +504,13 @@ fn askpass_script_body(secret_ref: &SecretReference) -> Result<String, BrokerErr
     Ok(format!("#!/bin/sh\nset -eu\n{command}"))
 }
 
-impl AskpassHelper {
-    fn script_path(&self) -> &Path {
-        &self.script_path
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use agent_ssh_common::{AuthMethod, parse_config};
+    use agent_ssh_common::parse_config;
 
-    use super::{askpass_script_body, describe_invocation, execute_plan, parse_secret_reference};
-    use crate::{Broker, RunRequest};
+    use super::*;
 
     const CERT_CONFIG: &str = r#"
 [broker]
@@ -335,7 +519,8 @@ audit_log_path = "./data/test-audit.jsonl"
 default_signer = "step_ca"
 
 [signers.step_ca]
-kind = "step-ca"
+kind = "local-ca"
+ca_key = "ca"
 
 [servers.staging-api]
 host = "10.0.1.10"
@@ -355,7 +540,8 @@ audit_log_path = "./data/test-audit.jsonl"
 default_signer = "step_ca"
 
 [signers.step_ca]
-kind = "step-ca"
+kind = "local-ca"
+ca_key = "ca"
 
 [servers.legacy-db]
 host = "10.0.5.12"
@@ -372,25 +558,62 @@ fail2ban_allowlist_confirmed = true
 template = "df -h"
 "#;
 
-    fn broker(config_source: &str) -> Broker {
-        let config = parse_config(config_source).expect("config");
-        Broker::from_config(config).expect("broker")
+    fn server(config_source: &str, alias: &str) -> ServerConfig {
+        let mut config = parse_config(config_source).expect("config");
+        config.servers.remove(alias).expect("server")
+    }
+
+    fn shell(script: &str, timeout: Duration) -> CommandOutput {
+        run_captured(Command::new("sh").args(["-c", script]), timeout).expect("run")
+    }
+
+    #[test]
+    fn output_is_capped_without_splitting_or_panicking() {
+        // 3-byte lines put the cap in the middle of a character.
+        let output = shell("yes é | head -c 1100000", Duration::from_secs(20));
+        assert_eq!(output.exit_code, 0);
+        assert!(output.stdout.ends_with("[output truncated]\n"));
+        assert!(output.stdout.len() < MAX_OUTPUT_BYTES + 100);
+    }
+
+    #[test]
+    fn timeout_keeps_partial_output_even_if_a_grandchild_holds_the_pipe() {
+        let started = Instant::now();
+        let output = shell(
+            "echo partial; sleep 5 & sleep 5",
+            Duration::from_millis(300),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(output.timed_out);
+        assert_eq!(output.exit_code, 124);
+        assert_eq!(output.stdout, "partial\n");
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipe_does_not_hide_the_exit_code() {
+        let output = shell("echo done; sleep 20 & exit 3", Duration::from_secs(10));
+        assert_eq!((output.stdout.as_str(), output.exit_code), ("done\n", 3));
+        assert!(!output.timed_out);
+    }
+
+    #[test]
+    fn pinned_host_key_disables_trust_on_first_use() {
+        let source = CERT_CONFIG.replace(
+            "port = 2222",
+            "port = 2222\nhost_key = \"ssh-ed25519 AAAAx\"",
+        );
+        let desc = describe(&server(&source, "staging-api"), "df -h");
+        assert!(desc.contains("StrictHostKeyChecking=yes"), "{desc}");
+        assert!(!desc.contains("accept-new"), "{desc}");
     }
 
     #[test]
     fn describe_invocation_is_publickey_only_and_non_interactive() {
-        let broker = broker(CERT_CONFIG);
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "staging-api".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: None,
-        });
-        let plan = outcome.result.expect("plan");
-
-        assert_eq!(plan.auth_method, AuthMethod::Certificate);
-        let desc = describe_invocation(&plan);
+        let desc = describe(&server(CERT_CONFIG, "staging-api"), "df -h");
+        assert!(
+            desc.contains("PubkeyAcceptedKeyTypes=ssh-ed25519-cert"),
+            "{desc}"
+        );
         assert!(
             desc.contains("BatchMode=yes"),
             "cert invocation should include BatchMode: {desc}"
@@ -439,18 +662,7 @@ template = "df -h"
 
     #[test]
     fn describe_invocation_for_legacy_password_is_redacted() {
-        let broker = broker(LEGACY_PASSWORD_CONFIG);
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "legacy-db".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: Some("CAB-100".to_string()),
-        });
-        let plan = outcome.result.expect("plan");
-
-        assert_eq!(plan.auth_method, AuthMethod::LegacyPassword);
-        let desc = describe_invocation(&plan);
+        let desc = describe(&server(LEGACY_PASSWORD_CONFIG, "legacy-db"), "df -h");
         assert!(
             desc.contains("SSH_ASKPASS=<broker-managed>"),
             "legacy password invocation should be redacted: {desc}"
@@ -470,19 +682,12 @@ template = "df -h"
     }
 
     #[test]
-    fn execute_plan_fails_closed_when_secret_reference_env_var_is_missing() {
+    fn prepare_fails_closed_when_secret_reference_env_var_is_missing() {
         let config = parse_config(LEGACY_PASSWORD_CONFIG).expect("config");
-        let broker = Broker::from_config(config.clone()).expect("broker");
-        let outcome = broker.plan_run(RunRequest {
-            actor: "test".to_string(),
-            server_alias: "legacy-db".to_string(),
-            profile: "disk".to_string(),
-            args: BTreeMap::new(),
-            approval_reference: Some("CAB-100".to_string()),
-        });
-        let plan = outcome.result.expect("plan");
-        let server = config.servers.get("legacy-db").expect("server");
-        let error = execute_plan(&plan, server, &BTreeMap::new()).expect_err("missing secret ref");
+        let server = &config.servers["legacy-db"];
+        let error = Connection::prepare(&config, "legacy-db", server, &BTreeMap::new())
+            .err()
+            .expect("missing secret ref");
         assert!(
             error
                 .to_string()
