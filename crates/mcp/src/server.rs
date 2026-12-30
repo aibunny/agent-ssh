@@ -8,7 +8,7 @@ use std::{
     io::{self, BufRead, Write},
     sync::{
         Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, Scope},
     time::{Duration, Instant},
@@ -28,7 +28,7 @@ const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 /// The tool list only changes with a new release.
 const CACHE_TTL_MS: u32 = 3_600_000;
 
-/// Calls that run at once. More are answered one after another.
+/// Calls that run at once. More are refused.
 const MAX_PARALLEL_CALLS: usize = 32;
 const MAX_JOBS: usize = 64;
 /// How long a background run may take before it is reported as a job.
@@ -40,6 +40,7 @@ const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
+const BUSY: i32 = -32000;
 const UNSUPPORTED_VERSION: i32 = -32022;
 
 const INSTRUCTIONS: &str = "Runs commands on SSH servers under the operator's policy. \
@@ -60,6 +61,7 @@ pub fn serve(
     let server = Server {
         load,
         jobs: Mutex::default(),
+        next_job: AtomicU64::new(1),
         job_done: Condvar::new(),
         stopping: AtomicBool::new(false),
     };
@@ -81,8 +83,13 @@ pub fn serve(
             }
             let message = serde_json::from_str::<Value>(&line);
             let is_call = matches!(&message, Ok(message) if message["method"] == "tools/call");
-            if !is_call || calls.load(Ordering::Relaxed) >= MAX_PARALLEL_CALLS {
+            if !is_call {
                 return send(server.respond(scope, message));
+            }
+            if calls.load(Ordering::Relaxed) >= MAX_PARALLEL_CALLS {
+                let error = json!({ "code": BUSY, "message": "too many calls are running; try again later" });
+                let id = message.map(|message| message["id"].clone()).unwrap_or_default();
+                return send(Some(json!({ "jsonrpc": "2.0", "id": id, "error": error })));
             }
             calls.fetch_add(1, Ordering::Relaxed);
             scope.spawn(move || {
@@ -112,6 +119,7 @@ struct Server<F> {
     load: F,
     /// Background runs. `None` while they run.
     jobs: Mutex<BTreeMap<u64, Option<ToolResult>>>,
+    next_job: AtomicU64,
     job_done: Condvar,
     stopping: AtomicBool,
 }
@@ -363,7 +371,7 @@ impl<F: Fn() -> Result<AgentSshClient, AgentSshError> + Sync> Server<F> {
                 };
                 jobs.remove(&id);
             }
-            let id = jobs.last_key_value().map_or(1, |(id, _)| id + 1);
+            let id = self.next_job.fetch_add(1, Ordering::Relaxed);
             jobs.insert(id, None);
             id
         };

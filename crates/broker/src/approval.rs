@@ -23,6 +23,10 @@ use crate::{BrokerError, files};
 /// Stops a caller from flooding the operator or the disk.
 const MAX_PENDING_REQUESTS: usize = 100;
 const REQUEST_TTL_SECONDS: i64 = 24 * 60 * 60;
+/// Extension of a declined request's file.
+const DECLINED: &str = "declined";
+/// Longer than any request can wait.
+const DECLINED_FOR: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 const ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What a request asks for and a grant permits.
@@ -133,23 +137,16 @@ impl ApprovalStore {
         self
     }
 
-    /// Wait until the operator answers a request. `None` if nobody did in time.
-    pub fn wait(
-        &self,
-        id: &str,
-        server: &str,
-        scope: &ApprovalScope,
-        stop: impl Fn() -> bool,
-        deadline: Instant,
-    ) -> Option<bool> {
+    /// Wait until a request is gone. `false` if the operator declined it, and `None`
+    /// if nobody answered in time. After `true`, another caller may still have used
+    /// the approval first.
+    pub fn wait(&self, id: &str, stop: impl Fn() -> bool, deadline: Instant) -> Option<bool> {
+        let declined = self.requests.join(id).with_extension(DECLINED);
         loop {
-            let answered = !self.requests().iter().any(|(_, request)| request.id == id);
-            // The grant is written before the request is deleted.
-            if self.is_granted(None, server, scope) {
-                return Some(true);
-            }
-            if answered {
-                return Some(false);
+            // Declining renames the file, so look for the new name last.
+            let gone = !self.requests().iter().any(|(_, request)| request.id == id);
+            if gone {
+                return Some(!declined.exists());
             }
             if stop() || Instant::now() >= deadline {
                 return None;
@@ -195,7 +192,15 @@ impl ApprovalStore {
         })
     }
 
-    /// Delete a grant or a pending request.
+    /// Make a used grant available again, because nothing ran under it.
+    pub fn restore(&self, grant: &ApprovalGrant) {
+        if grant.scope.is_single_use() {
+            // If this fails, the operator has to approve again.
+            let _ = write(&self.grants, &grant.id, grant);
+        }
+    }
+
+    /// Delete a grant, or decline a pending request.
     pub fn revoke(&self, id: &str) -> Result<String, BrokerError> {
         let grants = (self.grants().into_iter())
             .map(|(path, grant)| (path, grant.id, grant.scope, grant.servers.join(", ")));
@@ -206,8 +211,26 @@ impl ApprovalStore {
                 .chain(requests)
                 .find(|(_, found, ..)| found == id)
                 .ok_or_else(|| BrokerError::ApprovalNotFound { id: id.to_string() })?;
-        fs::remove_file(&path).map_err(|source| BrokerError::StateIo { path, source })?;
+        let removed = if path.starts_with(&self.requests) {
+            self.forget_declined();
+            fs::rename(&path, path.with_extension(DECLINED))
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.map_err(|source| BrokerError::StateIo { path, source })?;
         Ok(format!("{scope} on {servers}"))
+    }
+
+    /// Declined requests stay for a while, so that waiting callers can see the answer.
+    fn forget_declined(&self) {
+        let entries = fs::read_dir(&self.requests).into_iter().flatten().flatten();
+        for path in entries.map(|entry| entry.path()) {
+            let is_declined = path.extension().is_some_and(|end| end == DECLINED);
+            let age = || path.metadata().ok()?.modified().ok()?.elapsed().ok();
+            if is_declined && age().is_some_and(|age| age > DECLINED_FOR) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     fn find(
@@ -474,7 +497,7 @@ mod tests {
         };
         let wait = |id: &str, millis| {
             let deadline = Instant::now() + Duration::from_millis(millis);
-            store.wait(id, "prod", &logs(), || false, deadline)
+            store.wait(id, || false, deadline)
         };
         let id = ask();
         assert_eq!(wait(&id, 0), None);
@@ -488,6 +511,12 @@ mod tests {
             waiting.join().expect("wait")
         });
         assert_eq!(answer, Some(true));
+        // Another caller used the approval first. That is not a refusal.
+        let grant = store.consume("a", None, "prod", &logs()).expect("use");
+        assert_eq!(wait(&id, 0), Some(true));
+
+        store.restore(&grant);
+        store.consume("a", None, "prod", &logs()).expect("restored");
     }
 
     #[test]

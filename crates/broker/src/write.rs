@@ -17,7 +17,8 @@ dir=$(dirname -- "$1")
 real=$(cd -P -- "$dir" && pwd -P) || fail "cannot open $dir"
 [ "$real" = "$dir" ] || fail "$dir leads to $real through a symlink"
 [ ! -L "$1" ] || fail "$1 is a symlink"
-[ ! -d "$1" ] || fail "$1 is a directory"
+[ ! -e "$1" ] || [ -f "$1" ] || fail "$1 is not a regular file"
+[ ! -e "$1" ] || [ -w "$1" ] || fail "$1 is read-only"
 new=$(mktemp "$dir/.agent-ssh.XXXXXX")
 trap 'rm -f -- "$new"' EXIT
 if [ -e "$1" ]; then cp -p -- "$1" "$new"; else rm -f -- "$new"; : > "$new"; fi
@@ -108,7 +109,18 @@ mod tests {
         assert_eq!(write(&path("alias"), "x", "x").exit_code, 1);
         assert_eq!(write(&path("real"), "x", "x").exit_code, 1);
         assert_eq!(read("app.conf"), "new");
-        assert_eq!(fs::read_dir(&dir).expect("list").count(), 5, "no leftovers");
+
+        let pipe = path("pipe");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        let output = write(&pipe, "x", "x");
+        assert!(output.stderr.contains("not a regular file"), "{output:?}");
+        assert_eq!(fs::read_dir(&dir).expect("list").count(), 6, "no leftovers");
     }
 
     #[test]

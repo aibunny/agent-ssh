@@ -24,7 +24,7 @@ use crate::{
 
 const MAX_COMMAND_LEN: usize = 4096;
 /// Longest time a grant may last: about one working day.
-const MAX_APPROVAL_TTL_SECONDS: u32 = 8 * 60 * 60;
+pub const MAX_APPROVAL_TTL_SECONDS: u32 = 8 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct Broker {
@@ -138,6 +138,9 @@ pub struct RunPlan {
     session: Option<SessionRecord>,
     #[serde(skip)]
     write: Option<FileWrite>,
+    /// Approvals already used for this plan.
+    #[serde(skip)]
+    claimed: Option<Vec<ApprovalGrant>>,
 }
 
 #[derive(Debug)]
@@ -366,8 +369,8 @@ impl Broker {
         }
     }
 
-    /// Wait for the operator to answer the request in `error`. `Ok` means approved,
-    /// and an unanswered request returns `error` itself.
+    /// Wait for the operator to answer the request in `error`. After `Ok`, plan again.
+    /// An unanswered request returns `error` itself.
     pub fn wait_for_answer(
         &self,
         error: BrokerError,
@@ -382,7 +385,7 @@ impl Broker {
         else {
             return Err(error);
         };
-        match self.approvals().wait(id, server, scope, stop, deadline) {
+        match self.approvals().wait(id, stop, deadline) {
             Some(true) => Ok(()),
             Some(false) => Err(BrokerError::ApprovalDeclined {
                 server: server.clone(),
@@ -606,6 +609,7 @@ impl Broker {
             needs,
             session,
             write,
+            claimed: None,
         })
     }
 
@@ -911,21 +915,63 @@ impl Broker {
             Some(_) => None,
             None => Some(self.connect(alias)?),
         };
-        let ids = self.approval_ids(request, alias, &plan.needs);
-        for (scope, id) in plan.needs.iter().zip(ids) {
-            let grant = (self.approvals()).consume(&request.actor, id, alias, scope)?;
-            approvals.push(grant.id);
-        }
+        let grants = match &plan.claimed {
+            Some(grants) => grants.clone(),
+            None => self.use_approvals(request, plan)?,
+        };
+        approvals.extend(grants.into_iter().map(|grant| grant.id));
         let timeout = Duration::from_secs(self.config.broker.command_timeout_seconds);
         let command = plan.remote_command();
         let input = plan.write.as_ref().map(|write| write.content.as_slice());
         match (&plan.session, connection) {
-            (Some(session), _) => executor::execute_in_session(session, &command, input, timeout),
+            (Some(session), _) => {
+                let output = executor::execute_in_session(session, &command, input, timeout)?;
+                // Pausing closes the connection, and `ssh` then exits with this code.
+                if output.exit_code == 255 {
+                    self.require_running()?;
+                }
+                Ok(output)
+            }
             (None, Some(connection)) => {
                 executor::execute(&connection, server, &command, input, timeout)
             }
             (None, None) => unreachable!("connected above"),
         }
+    }
+
+    /// Use the plan's approvals now, so that several plans start together or not at all.
+    pub fn claim(&self, request: &RunRequest, plan: &mut RunPlan) -> Result<(), BrokerError> {
+        plan.claimed = Some(self.use_approvals(request, plan)?);
+        Ok(())
+    }
+
+    /// Undo [`Self::claim`] for a plan that did not run.
+    pub fn release(&self, plan: &mut RunPlan) {
+        for grant in plan.claimed.take().into_iter().flatten() {
+            self.approvals().restore(&grant);
+        }
+    }
+
+    /// Use every approval that the plan needs, or none.
+    fn use_approvals(
+        &self,
+        request: &RunRequest,
+        plan: &RunPlan,
+    ) -> Result<Vec<ApprovalGrant>, BrokerError> {
+        let alias = plan.server_alias.as_str();
+        let ids = self.approval_ids(request, alias, &plan.needs);
+        let mut used = Vec::new();
+        for (scope, id) in plan.needs.iter().zip(ids) {
+            match (self.approvals()).consume(&request.actor, id, alias, scope) {
+                Ok(grant) => used.push(grant),
+                Err(error) => {
+                    used.iter()
+                        .for_each(|grant| self.approvals().restore(grant));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(used)
     }
 
     /// The caller's approval id for each scope. If the id fits some scopes, the

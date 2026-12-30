@@ -1,7 +1,13 @@
 //! Turns the hosts of an OpenSSH config into servers.
 
-use std::{collections::BTreeMap, env, fs, path::PathBuf, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::PathBuf,
+    process::Command,
+};
 
+use agent_ssh_common::parse_config;
 use serde_json::json;
 
 const HEADER: &str = r#"# agent-ssh config, made from your SSH config. Check it with:
@@ -36,7 +42,7 @@ pub fn config() -> Result<(String, usize), String> {
     let source = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let mut servers = BTreeMap::new();
-    for host in hosts(&source) {
+    for host in hosts(&source).collect::<BTreeSet<_>>() {
         let output = Command::new("ssh")
             .arg("-G")
             .arg("-F")
@@ -53,9 +59,11 @@ pub fn config() -> Result<(String, usize), String> {
         let settings = String::from_utf8_lossy(&output.stdout);
         // Git hosts run no commands.
         if setting(&settings, "user") != "git" {
-            let name = alias(host);
-            let server = server(&name, host, &settings);
-            servers.entry(name).or_insert(server);
+            let mut name = alias(host);
+            while servers.contains_key(&name) {
+                name.push_str("-2");
+            }
+            servers.insert(name.clone(), server(&name, host, &settings));
         }
     }
     let count = (servers.values())
@@ -75,7 +83,10 @@ fn hosts(source: &str) -> impl Iterator<Item = &str> {
     let words = |line| str::split(line, |c: char| c.is_whitespace() || c == '=');
     (source.lines())
         .filter_map(move |line| {
-            let mut words = words(line).filter(|word| !word.is_empty());
+            let mut words = words(line)
+                .map(|word| word.trim_matches('"'))
+                .filter(|word| !word.is_empty())
+                .take_while(|word| !word.starts_with('#'));
             let is_host = words.next()?.eq_ignore_ascii_case("host");
             is_host.then_some(words)
         })
@@ -109,17 +120,26 @@ fn server(name: &str, host: &str, settings: &str) -> String {
         json!(user),
         setting(settings, "port"),
     );
-    if user != "root" {
+    let (text, problem) = if user == "root" {
+        // An agent with root on a server can undo any rule there, so do not enable it unasked.
+        let reason = "logs in as root. Remove the \"# \" below only if you accept that.";
+        let text = format!("{text}root_login_acknowledged = true\n");
+        (text, Some(reason.to_string()))
+    } else {
+        let config = parse_config(&format!("{HEADER}{}{GROUP}{text}", diagnose()));
+        let problem = config.err().map(|error| {
+            let reason = error.to_string().replace('\n', " ");
+            format!("needs changes: {reason}")
+        });
+        (text, problem)
+    };
+    let Some(problem) = problem else {
         return text;
-    }
-    // An agent with root on a server can undo any rule there, so do not enable it unasked.
-    let text = format!("{text}root_login_acknowledged = true\n");
+    };
     let commented: String = (text.trim().lines())
         .map(|line| format!("# {line}\n"))
         .collect();
-    format!(
-        "\n# {name} logs in as root. Remove the \"# \" below only if you accept that.\n{commented}"
-    )
+    format!("\n# {host} {problem}\n{commented}")
 }
 
 #[cfg(test)]
@@ -129,10 +149,10 @@ mod tests {
     #[test]
     fn finds_hosts_and_skips_patterns() {
         let source = "Host web-1 *.internal !bad\n  HostName 10.0.0.1\n\
-                      host=db.example.com\nMatch host x\nHost *\n# Host no\nHostName h\n";
+                      host=db.example.com \"web-9\" # main box\nMatch host x\nHost *\n# Host no\nHostName h\n";
         assert_eq!(
             hosts(source).collect::<Vec<_>>(),
-            ["web-1", "db.example.com"]
+            ["web-1", "db.example.com", "web-9"]
         );
         assert_eq!(alias("DB.example.com"), "db-example-com");
     }
@@ -148,6 +168,9 @@ mod tests {
         assert_eq!(parsed.servers["web-1"].port, 2222);
         assert!(parsed.servers["web-1"].ask_commands.is_empty());
         agent_ssh_broker::Broker::from_config(parsed).expect("rules");
+
+        let odd = server("x", "x", &settings("1admin"));
+        assert!(odd.starts_with("\n# x needs changes"), "{odd}");
 
         // Following the instruction in the comment gives a server that loads.
         let uncommented: String = (root.lines().skip(2))

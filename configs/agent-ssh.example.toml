@@ -39,6 +39,8 @@ rules = [
   "sudo -n systemctl restart api",
   "sudo -n systemctl reload nginx",
 ]
+# Files that a caller may replace, with the same approval as the commands above.
+write = ["/srv/api/config/*"]
 
 [groups.staging]
 user = "deploy"

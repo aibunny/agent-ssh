@@ -557,6 +557,17 @@ fn one_command_runs_on_a_group_or_not_at_all() {
         let results = value["results"].as_array().expect("results");
         results.iter().map(|r| r["stdout"].clone()).collect()
     };
+    let started = Instant::now();
+    let (result, _) = server.json(&["exec", "--group", "pair", "--cmd", "sleep 3"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "one after the other"
+    );
+    let names: Vec<_> = (result["results"].as_array().expect("results").iter())
+        .map(|result| result["server_alias"].clone())
+        .collect();
+    assert_eq!(names, ["box", "box2"]);
+
     let (result, code) = server.json(&["exec", "--group", "pair", "--cmd", "echo hi"]);
     assert_eq!((stdouts(&result), code), (vec!["hi\n".into(); 2], 0));
 
@@ -583,8 +594,71 @@ fn one_command_runs_on_a_group_or_not_at_all() {
     let (result, code) = server.json(&change);
     assert_ne!(code, 0);
     assert_ne!(result["results"][0]["exit_code"], 0, "{result}");
-    let second = result["results"][1]["error"].as_str().expect("error");
-    assert!(second.contains("not run"), "{result}");
+    let second = &result["results"][1];
+    assert_eq!(second["server_alias"], "box2");
+    let error = second["error"].as_str().expect("error");
+    assert!(error.contains("not run"), "{result}");
+}
+
+#[test]
+fn group_change_uses_all_approvals_before_it_starts() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let marker = server.dir.path().join("marker");
+    let command = format!("touch {}; sleep 2; exit 3 # $x", marker.display());
+    let group = ["exec", "--group", "pair", "--cmd", &command];
+    let ids = server.json(&group).0["approval_requests"].clone();
+    for id in ids.as_array().expect("requests") {
+        server.approve(id.as_str().expect("id"));
+    }
+    thread::scope(|scope| {
+        let change = scope.spawn(|| server.json(&group));
+        wait_until("the change to start", || marker.exists());
+        let other = server
+            .json(&["exec", "--server", "box2", "--cmd", &command])
+            .0;
+        assert!(other["approval_request"].is_string(), "{other}");
+        let id = other["approval_request"].as_str().expect("id");
+        server.json(&["approval", "revoke", id]);
+        assert_eq!(change.join().expect("change").1, 3);
+    });
+    // The second server did not run it, so its approval is still there.
+    let (result, code) = server.json(&["exec", "--server", "box2", "--cmd", &command]);
+    assert_eq!(code, 3, "{result}");
+}
+
+#[test]
+fn hosts_are_imported_from_the_ssh_config() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let init = |config: &str| {
+        fs::create_dir_all(home.path().join(".ssh")).expect("mkdir");
+        fs::write(home.path().join(".ssh/config"), config).expect("ssh config");
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-ssh"))
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .args(["--json", "init", "--force", "--from-ssh-config"])
+            .output()
+            .expect("init");
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).expect("json");
+        let text = fs::read_to_string(home.path().join("agent-ssh.toml")).expect("config");
+        (result["imported"].clone(), text)
+    };
+    let (count, text) = init(
+        "Host web-1 # main box\n HostName 10.0.0.1\n User deploy\nHost web.1\n User deploy\n\
+         Host db\n User root\nHost github.com\n User git\nHost *.internal\n User x\n",
+    );
+    assert_eq!(count, 2);
+    assert!(text.contains("[servers.web-1]") && text.contains("[servers.web-1-2]"));
+    assert!(text.contains("# [servers.db]") && !text.contains("github-com"));
+    assert!(!text.contains("servers.main") && !text.contains("servers.internal"));
+    run_ok(
+        Command::new(env!("CARGO_BIN_EXE_agent-ssh"))
+            .current_dir(home.path())
+            .args(["config", "validate"]),
+    );
+    assert_eq!(init("Host db\n User root\n").0, 0);
 }
 
 #[test]
@@ -648,6 +722,19 @@ fn pause_stops_everything_until_resume() {
         let error = refusal["error"].as_str().unwrap_or_default();
         assert!(code == 1 && error.contains("incident 7"), "{refusal}");
     }
+    assert_eq!(server.json(&["resume"]).1, 0);
+
+    // A caller whose session is closed under it learns why.
+    let id = server.open(&[])["id"].as_str().expect("id").to_string();
+    let args = ["session", "exec", "--session", &id, "--cmd", "sleep 3"];
+    thread::scope(|scope| {
+        let running = scope.spawn(|| server.json(&args).0);
+        thread::sleep(Duration::from_millis(1000));
+        assert_eq!(server.json(&["pause"]).1, 0);
+        let result = running.join().expect("session exec");
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(error.contains("paused"), "{result}");
+    });
     assert_eq!(server.json(&["resume"]).1, 0);
     assert_eq!(server.exec("echo hi").1, 0);
 }
@@ -774,10 +861,13 @@ fn mcp_answers_while_commands_run_and_follows_the_config() {
     let refusal = mcp.call("run", &hello);
     assert!(refusal["error"].is_string(), "removed rule: {refusal}");
 
-    // When the client goes, a call that waits for approval ends too.
+    // When the client goes, calls that wait for approval end too.
     let ask = json!({ "server": "box", "command": "echo $HOME", "wait_seconds": 600 });
-    mcp.send(1, "run", &ask);
-    thread::sleep(Duration::from_millis(300));
+    for id in 1..=32 {
+        mcp.send(id, "run", &ask);
+    }
+    mcp.send(33, "list_hosts", &json!({}));
+    assert_eq!(mcp.next(), (json!(33), Value::Null), "refused, not queued");
     drop(mcp.child.stdin.take());
     wait_until("the server to stop", || {
         mcp.child.try_wait().expect("wait").is_some()

@@ -12,8 +12,8 @@ use std::{
 
 use agent_ssh_broker::{
     Action, ApprovalGrant, ApprovalRequest, ApprovalScope, AuditFilter, AuditReader, BrokerError,
-    CommandOutput, MAX_CONTENT_BYTES, OpenSessionRequest, RunPlan, RunRequest, Target,
-    operator_program, printable,
+    CommandOutput, MAX_APPROVAL_TTL_SECONDS, MAX_CONTENT_BYTES, OpenSessionRequest, RunPlan,
+    RunRequest, Target, operator_program, printable,
 };
 use agent_ssh_common::{AuditEvent, AuditOutcome, SessionMode};
 use agent_ssh_mcp::{AgentSshClient, AgentSshError, RunResult, Wait, results_json};
@@ -554,10 +554,11 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
         }
 
         Command::Run(args) => {
+            let is_single = args.target.is_single();
             let (_, requests) = fleet(&client, args.target, args.action.parse()?)?;
             let plans = client.plan_all(&requests, Wait::default())?;
             if json {
-                print_json(&one_or_all(&plans));
+                print_json(&one_or_all(is_single, &plans));
                 return Ok(ExitCode::SUCCESS);
             }
             for plan in plans {
@@ -582,6 +583,7 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
         }
 
         Command::Exec(ExecArgs { run, wait, dry_run }) => {
+            let is_single = run.target.is_single();
             let (servers, requests) = fleet(&client, run.target, run.action.parse()?)?;
             if dry_run {
                 let plans = client.plan_all(&requests, Wait::default())?;
@@ -590,7 +592,7 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                     let plans: Vec<_> = (plans.iter())
                         .map(|plan| json!({ "plan": plan, "ssh_command": describe(plan) }))
                         .collect();
-                    print_json(&one_or_all(&plans));
+                    print_json(&one_or_all(is_single, &plans));
                 } else {
                     for plan in &plans {
                         out!(
@@ -601,7 +603,8 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            return Ok(execute(&client, &servers, &requests, wait, json)?);
+            let servers = (!is_single).then_some(servers);
+            return Ok(execute(&client, servers, &requests, wait, json)?);
         }
 
         Command::Write(args) => {
@@ -614,8 +617,10 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 path: args.path,
                 content,
             };
+            let is_single = args.target.is_single();
             let (servers, requests) = fleet(&client, args.target, (action, args.approval))?;
-            return Ok(execute(&client, &servers, &requests, args.wait, json)?);
+            let servers = (!is_single).then_some(servers);
+            return Ok(execute(&client, servers, &requests, args.wait, json)?);
         }
 
         Command::Pause { note } => {
@@ -668,11 +673,11 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 let (action, approval) = action.parse()?;
                 let request = RunRequest {
                     actor,
-                    target: Target::Session(session.clone()),
+                    target: Target::Session(session),
                     action,
                     approval,
                 };
-                return Ok(execute(&client, &[session], &[request], wait, json)?);
+                return Ok(execute(&client, None, &[request], wait, json)?);
             }
             SessionCommand::Close { session } => {
                 client.close_session(&session)?;
@@ -702,6 +707,10 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 }
             }
         },
+
+        Command::Approval {
+            command: ApprovalCommand::Watch { ttl },
+        } => watch_approvals(load, ttl)?,
 
         Command::Approval { command } => handle_approval(&client, command, json)?,
 
@@ -837,6 +846,12 @@ impl ActionArgs {
     }
 }
 
+impl TargetArgs {
+    fn is_single(&self) -> bool {
+        self.group.is_none() && self.servers.len() == 1
+    }
+}
+
 impl WaitArg {
     fn start(&self) -> Wait<'static> {
         if !self.wait.is_zero() {
@@ -864,24 +879,26 @@ fn fleet(
     Ok((servers, requests))
 }
 
-/// One value as itself, so that asking one server gives a flat JSON object.
-fn one_or_all<T: Serialize>(values: &[T]) -> Value {
+/// A flat JSON object for a caller that named one server. A group always gives a
+/// list, even if it has one server.
+fn one_or_all<T: Serialize>(is_single: bool, values: &[T]) -> Value {
     match values {
-        [value] => json!(value),
+        [value] if is_single => json!(value),
         values => json!({ "results": values }),
     }
 }
 
-/// Run a command, and exit with its exit code or that of the first server where it failed.
+/// Run a command, and exit with its exit code or that of the first server where it
+/// failed. `servers` names the servers if the caller asked for more than one.
 fn execute(
     client: &AgentSshClient,
-    servers: &[String],
+    servers: Option<Vec<String>>,
     requests: &[RunRequest],
     wait: WaitArg,
     json: bool,
 ) -> Result<ExitCode, AgentSshError> {
-    if let [request] = requests {
-        let result = client.run(request, wait.start())?;
+    let Some(servers) = servers else {
+        let result = client.run(&requests[0], wait.start())?;
         if json {
             print_json(&result);
         } else {
@@ -892,10 +909,10 @@ fn execute(
             print_output(&label, &result.output);
         }
         return Ok(exit_code(&result));
-    }
+    };
     let results = client.run_all(requests, wait.start())?;
     if json {
-        print_json(&results_json(servers, &results));
+        print_json(&results_json(&servers, &results));
     } else {
         for (server, result) in servers.iter().zip(&results) {
             print_result(server, result);
@@ -1044,7 +1061,7 @@ fn handle_approval(
                 out!("revoked {id}: {what}");
             }
         }
-        ApprovalCommand::Watch { ttl } => watch_approvals(client, ttl)?,
+        ApprovalCommand::Watch { .. } => unreachable!("handled by the caller"),
     }
     Ok(())
 }
@@ -1094,9 +1111,15 @@ fn print_command(request: &ApprovalRequest) {
 }
 
 /// Ask the operator about each request. Equal requests on several servers are one question.
-fn watch_approvals(client: &AgentSshClient, ttl: Duration) -> Result<(), Failure> {
-    let broker = client.broker();
+fn watch_approvals(
+    load: impl Fn() -> Result<AgentSshClient, AgentSshError>,
+    ttl: Duration,
+) -> Result<(), Failure> {
     let ttl = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
+    if !(1..=MAX_APPROVAL_TTL_SECONDS).contains(&ttl) {
+        return Err("--ttl must be from 1s to 8h".to_string().into());
+    }
+    let mut client = load()?;
     let (send, answers) = mpsc::channel();
     thread::spawn(move || {
         (io::stdin().lines().map_while(Result::ok)).try_for_each(|line| send.send(line))
@@ -1104,7 +1127,7 @@ fn watch_approvals(client: &AgentSshClient, ttl: Duration) -> Result<(), Failure
     let mut skipped = Vec::new();
     out!("waiting for requests; press Ctrl-C to stop");
     loop {
-        let mut requests = broker.approval_requests();
+        let mut requests = client.broker().approval_requests();
         requests.retain(|request| !skipped.contains(&request.id));
         let Some(first) = requests.first().cloned() else {
             match answers.recv_timeout(FOLLOW_INTERVAL) {
@@ -1112,6 +1135,10 @@ fn watch_approvals(client: &AgentSshClient, ttl: Duration) -> Result<(), Failure
                 _ => continue,
             }
         };
+        // The request may be for a server that was added a moment ago. While the
+        // config is being edited and has errors, the last good one stays.
+        client = load().unwrap_or(client);
+        let broker = client.broker();
         // What was typed before a question must not answer it.
         while answers.recv_timeout(TYPED_AHEAD).is_ok() {}
         requests.retain(|request| {
@@ -1287,8 +1314,6 @@ fn handle_init(args: &InitArgs, json: bool) -> Result<ExitCode, Failure> {
     }
     let (config, imported) = if args.from_ssh_config {
         let (config, count) = import::config()?;
-        agent_ssh_common::parse_config(&config)
-            .map_err(|error| format!("the imported config needs changes: {error}"))?;
         (config, Some(count))
     } else {
         (STARTER_CONFIG.to_string(), None)

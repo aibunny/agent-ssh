@@ -168,10 +168,32 @@ impl AgentSshClient {
         requests: &[RunRequest],
         wait: Wait<'_>,
     ) -> Result<Vec<Result<RunResult, AgentSshError>>, AgentSshError> {
-        let plans = self.plan_all(requests, wait)?;
+        let mut plans = loop {
+            let mut plans = self.plan_all(requests, wait)?;
+            if requests.len() == 1 {
+                break plans;
+            }
+            // Use every approval before the first server starts. Otherwise another
+            // caller could use one, and a change would reach only some servers.
+            let claimed = (requests.iter().zip(&mut plans))
+                .try_for_each(|(request, plan)| self.broker.claim(request, plan));
+            match claimed {
+                Ok(()) => break plans,
+                Err(error) => {
+                    plans.iter_mut().for_each(|plan| self.broker.release(plan));
+                    // Planning again reports, or waits for, what is now missing.
+                    if !matches!(
+                        error,
+                        BrokerError::ApprovalRequired { .. } | BrokerError::ApprovalInvalid { .. }
+                    ) {
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
         let is_change = plans.iter().any(|plan| plan.requires_approval)
             || (requests.iter()).any(|request| matches!(request.action, Action::Write { .. }));
-        let work: Vec<_> = requests.iter().zip(plans).collect();
+        let work: Vec<_> = requests.iter().zip(&plans).collect();
         let results: Vec<_> = work.iter().map(|_| OnceLock::new()).collect();
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let worker = || {
@@ -181,7 +203,7 @@ impl AgentSshClient {
                     return;
                 };
                 let result = (self.record(self.broker.execute(request, plan))).map(|output| {
-                    let plan = plan.clone();
+                    let plan = (*plan).clone();
                     RunResult { plan, output }
                 });
                 if !matches!(&result, Ok(result) if result.output.exit_code == 0) {
@@ -196,9 +218,15 @@ impl AgentSshClient {
                 scope.spawn(worker);
             }
         });
-        Ok((results.into_iter())
+        let results: Vec<_> = (results.into_iter())
             .map(|result| result.into_inner().unwrap_or(Err(AgentSshError::NotRun)))
-            .collect())
+            .collect();
+        for (plan, result) in plans.iter_mut().zip(&results) {
+            if matches!(result, Err(error) if error.did_not_run()) {
+                self.broker.release(plan);
+            }
+        }
+        Ok(results)
     }
 
     /// `Ok` when the operator approved, or when the wait ended without an answer.
@@ -236,17 +264,30 @@ impl AgentSshClient {
 
     /// Refuse all work until [`Self::resume`], and close the open sessions.
     pub fn pause(&self, reason: Option<&str>) -> Result<usize, AgentSshError> {
-        self.record(self.broker.pause(&self.actor, reason))?;
+        // Do every step even if one fails, or the log cannot be written.
+        let mut errors: Vec<_> = (self.record(self.broker.pause(&self.actor, reason)).err())
+            .into_iter()
+            .collect();
+        let (sessions, events) = self.broker.list_sessions(&self.actor)?;
         let mut closed = 0;
-        for session in self.list_sessions()? {
-            match self.close_session(&session.id) {
+        for session in &sessions {
+            let outcome = self.broker.close_session(&self.actor, &session.id);
+            match outcome.result {
                 Ok(()) => closed += 1,
                 // Its own caller closed it first.
-                Err(AgentSshError::Broker(BrokerError::SessionNotFound { .. })) => {}
-                Err(error) => return Err(error),
+                Err(BrokerError::SessionNotFound { .. }) => continue,
+                Err(_) => {}
             }
+            errors.extend(self.record(outcome).err());
         }
-        Ok(closed)
+        for event in &events {
+            let logged = self.broker.audit_logger().append(event);
+            errors.extend(logged.err().map(AgentSshError::from));
+        }
+        match errors.is_empty() {
+            true => Ok(closed),
+            false => Err(errors.swap_remove(0)),
+        }
     }
 
     pub fn resume(&self) -> Result<(), AgentSshError> {
@@ -317,6 +358,20 @@ pub enum AgentSshError {
 }
 
 impl AgentSshError {
+    /// Whether the command certainly did not start.
+    fn did_not_run(&self) -> bool {
+        matches!(
+            self,
+            Self::NotRun
+                | Self::Broker(
+                    BrokerError::Paused { .. }
+                        | BrokerError::SignerFailed { .. }
+                        | BrokerError::ConnectionFiles { .. }
+                        | BrokerError::SshNotFound
+                )
+        )
+    }
+
     fn approval_request(&self) -> Option<&str> {
         match self {
             Self::Broker(BrokerError::ApprovalRequired { request, .. }) => request.as_deref(),
@@ -515,6 +570,32 @@ allow_commands = ["diagnose"]
                 ("executed".into(), "df -h".into())
             ]
         );
+    }
+
+    #[test]
+    fn pause_stops_what_was_already_planned() {
+        let (_dir, client) = client("audit.jsonl");
+        let request = run("df -h");
+        let plan = client.plan(&request).expect("plan");
+        client.pause(Some("why")).expect("pause");
+        let refused = client.broker().execute(&request, &plan).result;
+        assert!(
+            matches!(&refused, Err(BrokerError::Paused { reason }) if reason.as_deref() == Some("why")),
+            "{refused:?}"
+        );
+        client.resume().expect("resume");
+        assert!(client.run(&request, Wait::default()).is_ok());
+    }
+
+    #[test]
+    fn pause_works_without_an_audit_log() {
+        let (dir, client) = client("audit.jsonl");
+        fs::create_dir(dir.path().join("audit.jsonl")).expect("block the log");
+        client
+            .pause(None)
+            .expect_err("reports that it was not logged");
+        fs::remove_dir(dir.path().join("audit.jsonl")).expect("unblock");
+        client.plan(&run("df -h")).expect_err("paused");
     }
 
     #[test]

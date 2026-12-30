@@ -173,6 +173,13 @@ pub(crate) enum Pattern {
 }
 
 impl Pattern {
+    fn exact(&self) -> Option<&str> {
+        match self {
+            Self::Exact(word) => Some(word),
+            Self::Any | Self::Prefix(_) => None,
+        }
+    }
+
     fn parse(text: &str) -> Result<Self, String> {
         let (prefix, wildcard) = match text.strip_suffix('*') {
             Some(prefix) => (prefix, true),
@@ -289,13 +296,29 @@ impl CommandRule {
         if open_ended && runs_argument(program) {
             return refuse(name);
         }
+        // Words as a caller types them. `None` stands for a free one.
+        let words = (self.words.iter().map(|word| Some(word.as_str())))
+            .chain(self.operands.iter().map(Pattern::exact));
+        let words: Vec<_> = words.collect();
         if RUNS_IN_CONTAINERS.contains(&name)
-            && let Some(verb) = (self.words.iter()).position(|w| RUN_VERBS.contains(&w.as_str()))
+            && let Some(verb) =
+                (words.iter()).position(|word| word.is_some_and(|word| RUN_VERBS.contains(&word)))
         {
-            if open_ended && let Some(word) = self.words[verb..].iter().find(|w| runs_argument(w)) {
+            let inner: Vec<_> = (words[verb + 1..].iter().filter(|w| **w != Some("--"))).collect();
+            if open_ended
+                && let Some(word) = inner.iter().flat_map(|w| **w).find(|w| runs_argument(w))
+            {
                 return refuse(word);
             }
-            if self.repeats && self.operands.last() == Some(&Pattern::Any) {
+            // The container and the program come first. A flag among them may take
+            // the next word as its value.
+            let is_flag = |word: &&&Option<&str>| word.is_some_and(|word| word.starts_with('-'));
+            let fixed = 2 + 2 * inner.iter().filter(is_flag).count();
+            let is_open = |index: usize| {
+                (self.operands).contains(&Pattern::Any)
+                    && inner.get(index).is_none_or(|w| w.is_none())
+            };
+            if (0..fixed).any(is_open) {
                 return refuse(name);
             }
         }
@@ -672,6 +695,12 @@ mod tests {
             "/usr/bin/python3.12 *",
             "docker exec app sh [-c=]",
             "docker exec * ...",
+            "docker exec app *",
+            "docker exec -u root app *",
+            "docker run *",
+            "docker run [--rm -c=] alpine sh",
+            "docker [-c=] exec app sh",
+            "sudo -n docker exec app sh [-c=]",
             "kubectl exec [-n=] deploy/api -- bash *",
             "git [-c=] status",
             "find [-exec=] /srv/*",
@@ -684,6 +713,16 @@ mod tests {
         }
         CommandRule::parse("python3 /srv/app/manage.py migrate").expect("exact arguments");
         CommandRule::parse("systemctl status ssh").expect("a service, not the program");
+        for rule in [
+            "docker exec app cat *",
+            "docker exec app tail [-n=] /var/log/app.log",
+            "docker exec [-u=] app cat *",
+            "docker compose exec app ls * ...",
+            "kubectl exec deploy/api -- cat *",
+            "docker logs [--tail=] *",
+        ] {
+            CommandRule::parse(rule).unwrap_or_else(|error| panic!("{rule}: {error}"));
+        }
     }
 
     /// The shell must see exactly the words that were checked.

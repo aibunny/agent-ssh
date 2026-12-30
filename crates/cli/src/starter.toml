@@ -52,6 +52,9 @@ rules = [
 description = "Restart the application"
 rules = ["sudo -n systemctl restart my-app"]          # CHANGE ME
 
+# A set can also permit replacing files:
+#   write = ["/srv/my-app/config/*"]
+
 # ── Servers ───────────────────────────────────────────────────────────────────
 # Servers take the settings of their group. A server's own settings win.
 

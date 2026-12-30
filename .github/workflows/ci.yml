@@ -39,6 +39,9 @@ jobs:
           AGENT_SSH_REQUIRE_SSHD: "1"
         run: ./scripts/bootstrap-dev.sh
 
+      - name: Test the separate broker account
+        run: ./scripts/test-isolation.sh target/debug/agent-ssh
+
   deny:
     name: cargo deny
     runs-on: ubuntu-22.04

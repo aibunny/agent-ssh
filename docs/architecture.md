@@ -17,12 +17,20 @@ The CLI and the MCP server both call `AgentSshClient`, so the same policy and th
 2. It matches the command against the server's command sets, or renders the profile.
 3. If the request needs approval, it looks for a matching approval. If there is none, it records a request and refuses.
 4. It writes a `planned` or `blocked` audit event. If the write fails, the command does not run.
-5. It uses the approval. An approval for one use is a file, and deleting the file uses it, so two callers cannot share it.
+5. It checks that you have not paused the broker, and uses the approval. An approval for one use is a file, and deleting the file uses it, so two callers cannot share it.
 6. It prepares a private temporary directory with what the connection needs: a new key and certificate, the pinned host key, or a helper that reads the password from the keychain.
-7. It runs `ssh` with no standard input, limits on output, and a deadline.
+7. It runs `ssh` with limits on output and a deadline. Only a file write has standard input.
 8. It deletes the directory, writes an `executed` or `failed` audit event, and returns the output.
 
 `agent-ssh run` and the MCP option `check_only` stop after step 4.
+
+A run on several servers does steps 1 to 4 for all of them first, and goes on only if all of them permit it. It also uses all approvals before the first server starts, so no other caller can take one in between. Servers where the command did not run get their approval back.
+
+A caller that waits for approval checks twice a second whether its request is still there. Granting a request deletes its file, and the caller then checks the policy again. Declining renames the file, so the caller can tell the difference.
+
+## File writes
+
+A write follows the same steps as a command. The broker runs a fixed `sh` script with the path as a quoted argument, and sends the content on standard input. The script refuses symlinks, writes a temporary file next to the target, checks its size, and renames it.
 
 ## SSH options
 
@@ -44,9 +52,10 @@ The broker keeps its state in the directory that contains the audit log:
 | `approvals/` | Active approvals, one file each. |
 | `requests/` | Requests that wait for the operator. |
 | `sessions/` | Open sessions. |
+| `paused` | Exists while the broker is paused. Contains your note. |
 
 ## MCP
 
-The server reads one JSON-RPC message from each line of standard input and answers on standard output. It supports protocol version 2026-07-28 and the `initialize` versions from 2024-11-05 to 2025-11-25. It has tools only, and it runs one call at a time, so a slow command delays the next call.
+The server reads one JSON-RPC message from each line of standard input and answers on standard output. It supports protocol version 2026-07-28 and the `initialize` versions from 2024-11-05 to 2025-11-25. It has tools only. Each tool call loads the config and runs on its own thread, up to 32 at once. More calls get an error. Background runs keep their results in memory, so they are lost when the server stops. When the input ends, calls that wait for approval stop, and commands that are running finish.
 
-The reasons for these choices are in the [design of the change that introduced them](../openspec/changes/enforce-broker-boundary/design.md).
+The reasons for these choices are in the [design of the change that introduced them](../openspec/changes/enforce-broker-boundary/design.md) and in the [design of version 0.4](../openspec/changes/fleet-and-operator-flows/design.md).

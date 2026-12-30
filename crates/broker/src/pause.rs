@@ -1,6 +1,10 @@
 //! One switch that stops all work.
 
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
 
 use agent_ssh_common::{AuditAction, AuditOutcome};
 
@@ -15,14 +19,16 @@ impl Broker {
         self.data_dir().join("paused")
     }
 
-    /// Refuse all work until [`Self::resume`]. The file holds the operator's reason.
+    /// Refuse all work until [`Self::resume`]. The file holds the operator's reason,
+    /// but any file there pauses the broker, even one that is not complete.
     pub fn pause(&self, actor: &str, reason: Option<&str>) -> AuditedOutcome<()> {
         let path = self.pause_path();
         let result = files::create_private_dir(self.data_dir())
-            .and_then(|()| match path.exists() {
-                true => Ok(()),
-                false => files::write_private(&path, reason.unwrap_or_default().as_bytes()),
+            .and_then(|()| {
+                let mut options = OpenOptions::new();
+                files::open_private(&path, options.write(true).create(true).truncate(true))
             })
+            .and_then(|mut file| file.write_all(reason.unwrap_or_default().as_bytes()))
             .map_err(|source| BrokerError::StateIo { path, source });
         let message = reason.unwrap_or("no reason given");
         audited(actor, AuditAction::Pause, message, result)
