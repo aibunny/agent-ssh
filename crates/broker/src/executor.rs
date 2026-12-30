@@ -5,7 +5,7 @@
 //! when it is dropped.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::PermissionsExt,
@@ -46,6 +46,14 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
+    /// Keep the start and end of each stream, so that both together have about
+    /// `max` bytes.
+    pub fn shorten(&mut self, max: usize) {
+        let for_stderr = (max / 4).max(max.saturating_sub(self.stdout.len()));
+        shorten(&mut self.stderr, for_stderr);
+        shorten(&mut self.stdout, max - self.stderr.len().min(for_stderr));
+    }
+
     /// Audit message for this result.
     pub(crate) fn summary(&self) -> String {
         if self.timed_out {
@@ -54,6 +62,23 @@ impl CommandOutput {
             format!("command completed with exit code {}", self.exit_code)
         }
     }
+}
+
+fn shorten(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let is_boundary = |index: &usize| text.is_char_boundary(*index);
+    let head = (0..=max / 2).rev().find(is_boundary).unwrap_or(0);
+    let tail = (text.len() - max / 2..=text.len())
+        .find(is_boundary)
+        .unwrap_or(text.len());
+    // "At least", because the broker may have left out some of the middle already.
+    let note = format!(
+        "\n[agent-ssh left out at least {} bytes here]\n",
+        tail - head
+    );
+    text.replace_range(head..tail, &note);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +173,7 @@ pub(crate) fn execute(
     connection: &Connection,
     server: &ServerConfig,
     rendered_command: &str,
+    input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<CommandOutput, BrokerError> {
     let mut command = connection.command();
@@ -155,13 +181,14 @@ pub(crate) fn execute(
         .args(["-o", "ControlPath=none", "-p", &server.port.to_string()])
         .arg(target(server))
         .arg(rendered_command);
-    run_captured(&mut command, timeout).map_err(map_ssh_spawn_error)
+    run_captured(&mut command, input, timeout).map_err(map_ssh_spawn_error)
 }
 
 /// Run one command over an open session's connection.
 pub(crate) fn execute_in_session(
     session: &SessionRecord,
     rendered_command: &str,
+    input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<CommandOutput, BrokerError> {
     let mut command = Command::new("ssh");
@@ -173,7 +200,7 @@ pub(crate) fn execute_in_session(
         .args(["-o", "ControlMaster=no", "-o", "ProxyCommand=false"])
         .args(["-o", "BatchMode=yes", "-o", "ForwardAgent=no"])
         .args(["-o", "ForwardX11=no", "agent-ssh", rendered_command]);
-    run_captured(&mut command, timeout).map_err(map_ssh_spawn_error)
+    run_captured(&mut command, input, timeout).map_err(map_ssh_spawn_error)
 }
 
 /// Send `check` or `exit` to a session's connection. False if it is gone.
@@ -276,13 +303,22 @@ fn ssh_options(server: &ServerConfig, dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Run `command` with no stdin, bounded output, and a deadline.
-pub(crate) fn run_captured(command: &mut Command, timeout: Duration) -> io::Result<CommandOutput> {
+/// Run `command` with bounded output and a deadline. Without `input`, it has no stdin.
+pub(crate) fn run_captured(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<CommandOutput> {
+    let stdin = input.map_or_else(Stdio::null, |_| Stdio::piped());
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input.map(<[u8]>::to_vec)) {
+        // If the command stops reading, its exit code says why.
+        thread::spawn(move || stdin.write_all(&input));
+    }
     let stdout = child.stdout.take().map(Capture::start);
     let stderr = child.stderr.take().map(Capture::start);
     let mut deadline = Instant::now() + timeout;
@@ -329,15 +365,34 @@ pub(crate) fn run_captured(command: &mut Command, timeout: Duration) -> io::Resu
     Ok(output)
 }
 
-/// Reads a stream on its own thread, keeping at most [`MAX_OUTPUT_BYTES`].
+/// Reads a stream on its own thread, keeping the start and end of long output.
 struct Capture {
-    kept: Arc<Mutex<(Vec<u8>, bool)>>,
+    kept: Arc<Mutex<Kept>>,
     reader: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Kept {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    left_out: usize,
+}
+
+impl Kept {
+    fn push(&mut self, bytes: &[u8]) {
+        let room = MAX_OUTPUT_BYTES / 2 - self.head.len();
+        let (head, tail) = bytes.split_at(bytes.len().min(room));
+        self.head.extend_from_slice(head);
+        self.tail.extend(tail);
+        let extra = self.tail.len().saturating_sub(MAX_OUTPUT_BYTES / 2);
+        self.tail.drain(..extra);
+        self.left_out += extra;
+    }
 }
 
 impl Capture {
     fn start(mut stream: impl Read + Send + 'static) -> Self {
-        let kept = Arc::new(Mutex::new((Vec::new(), false)));
+        let kept = Arc::<Mutex<Kept>>::default();
         let shared = Arc::clone(&kept);
         let reader = thread::spawn(move || {
             let mut chunk = [0; 8192];
@@ -349,9 +404,7 @@ impl Capture {
                     Err(_) => return,
                 };
                 let mut kept = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                let room = MAX_OUTPUT_BYTES - kept.0.len();
-                kept.0.extend_from_slice(&chunk[..count.min(room)]);
-                kept.1 |= count > room;
+                kept.push(&chunk[..count]);
             }
         });
         Self { kept, reader }
@@ -362,12 +415,19 @@ impl Capture {
     }
 
     fn text(&self) -> String {
-        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut text = String::from_utf8_lossy(&kept.0).into_owned();
-        if kept.1 {
-            text.push_str("\n[output truncated]\n");
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let left_out = kept.left_out;
+        let tail = kept.tail.make_contiguous().to_vec();
+        if left_out == 0 {
+            // Join first, so that a character on the boundary stays whole.
+            let all = [kept.head.as_slice(), &tail].concat();
+            return String::from_utf8_lossy(&all).into_owned();
         }
-        text
+        format!(
+            "{}\n[agent-ssh left out {left_out} bytes here]\n{}",
+            String::from_utf8_lossy(&kept.head),
+            String::from_utf8_lossy(&tail)
+        )
     }
 }
 
@@ -564,15 +624,46 @@ template = "df -h"
     }
 
     fn shell(script: &str, timeout: Duration) -> CommandOutput {
-        run_captured(Command::new("sh").args(["-c", script]), timeout).expect("run")
+        run_captured(Command::new("sh").args(["-c", script]), None, timeout).expect("run")
+    }
+
+    #[test]
+    fn shortened_output_keeps_both_ends_of_both_streams() {
+        let output = |stdout: String, stderr: String| CommandOutput {
+            stdout,
+            stderr,
+            exit_code: 0,
+            timed_out: false,
+        };
+        let mut short = output("ok".to_string(), "é".repeat(20));
+        short.shorten(42);
+        assert_eq!((short.stdout.as_str(), short.stderr.len()), ("ok", 40));
+
+        let mut long = output(
+            format!("first{}last", "é".repeat(5000)),
+            format!("begin{}end", "x".repeat(5000)),
+        );
+        long.shorten(1000);
+        assert!(long.stdout.starts_with("first") && long.stdout.ends_with("last"));
+        assert!(long.stderr.starts_with("begin") && long.stderr.ends_with("end"));
+        assert!(
+            long.stdout.contains("left out at least 9"),
+            "{}",
+            long.stdout
+        );
+        assert!(long.stdout.len() + long.stderr.len() < 1200);
     }
 
     #[test]
     fn output_is_capped_without_splitting_or_panicking() {
         // 3-byte lines put the cap in the middle of a character.
-        let output = shell("yes é | head -c 1100000", Duration::from_secs(20));
+        let output = shell(
+            "yes é | head -c 1100000; echo the end",
+            Duration::from_secs(20),
+        );
         assert_eq!(output.exit_code, 0);
-        assert!(output.stdout.ends_with("[output truncated]\n"));
+        assert!(output.stdout.contains("[agent-ssh left out "));
+        assert!(output.stdout.ends_with("the end\n"), "keeps the end");
         assert!(output.stdout.len() < MAX_OUTPUT_BYTES + 100);
     }
 

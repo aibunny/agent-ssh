@@ -5,10 +5,10 @@
 
 use std::{
     env, fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -74,6 +74,10 @@ impl Server {
             .port();
 
         let shown = path.display();
+        // Writes refuse symlinks, and on macOS the temporary directory is behind one.
+        let real = path.canonicalize().expect("path");
+        let real = real.display();
+        fs::create_dir(path.join("files")).expect("files");
         fs::write(
             path.join("sshd_config"),
             format!(
@@ -103,21 +107,36 @@ kind = "local-ca"
 ca_key = "ca"
 
 [commands.look]
-rules = ["echo [-n] * ...", "grep [-i] *", "sleep *", "touch {shown}/*"]
+rules = ["echo [-n] * ...", "grep [-i] *", "sleep *", "touch {shown}/*", "seq *"]
+write = ["{real}/files/*"]
 
 [commands.change]
-rules = ["touch /tmp/agent-ssh-test-nothing"]
+rules = ["touch /tmp/agent-ssh-test-nothing", "ls {shown}/missing"]
 
-[servers.box]
-host = "127.0.0.1"
+[profiles.say]
+template = "echo -w {{{{word}}}}"
+requires_approval = true
+
+[groups.pair]
 port = {port}
 user = "{user}"
-{root}
 environment = "test"
-host_key = "{host_key}"
 allow_commands = ["look"]
 ask_commands = ["change"]
 ask_unlisted = true
+allowed_profiles = ["say"]
+
+[servers.box]
+group = "pair"
+host = "127.0.0.1"
+host_key = "{host_key}"
+{root}
+
+[servers.box2]
+group = "pair"
+host = "127.0.0.1"
+host_key = "{host_key}"
+{root}
 
 [servers.locked]
 host = "127.0.0.1"
@@ -168,6 +187,45 @@ requires_approval = true
         (value, output.status.code().expect("exit code"))
     }
 
+    /// Run with `input` on standard input. Returns standard output and the exit code.
+    fn with_input(&self, args: &[&str], input: &str) -> (String, i32) {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("agent-ssh");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("send");
+        drop(stdin);
+        let output = child.wait_with_output().expect("output");
+        let text = String::from_utf8(output.stdout).expect("utf-8");
+        (text, output.status.code().expect("exit code"))
+    }
+
+    /// Answer the first question of `approval watch`. Returns what it showed.
+    fn answer(&self, answer: &str) -> String {
+        let mut watch = self
+            .command(&["approval", "watch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("watch");
+        let mut stdin = watch.stdin.take().expect("stdin");
+        // Typed before the question, so it must not count as the answer.
+        writeln!(stdin, "{}", if answer == "a" { "d" } else { "a" }).expect("send");
+        let mut stdout = BufReader::new(watch.stdout.take().expect("stdout"));
+        let mut shown = String::new();
+        while !shown.contains("[a/d/s]") {
+            assert_ne!(stdout.read_line(&mut shown).expect("read"), 0, "{shown}");
+        }
+        writeln!(stdin, "{answer}").expect("send");
+        drop(stdin);
+        stdout.read_to_string(&mut shown).expect("read");
+        assert_eq!(watch.wait().expect("wait").code(), Some(0));
+        shown
+    }
+
     fn exec(&self, command: &str) -> (Value, i32) {
         self.json(&["exec", "--server", "box", "--cmd", command])
     }
@@ -191,7 +249,7 @@ requires_approval = true
     }
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -488,4 +546,240 @@ fn mcp_client_can_run_a_command() {
         "{response}"
     );
     assert!(server.audit().iter().all(|event| event["actor"] == "bot"));
+}
+
+#[test]
+fn one_command_runs_on_a_group_or_not_at_all() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let stdouts = |value: &Value| -> Vec<Value> {
+        let results = value["results"].as_array().expect("results");
+        results.iter().map(|r| r["stdout"].clone()).collect()
+    };
+    let (result, code) = server.json(&["exec", "--group", "pair", "--cmd", "echo hi"]);
+    assert_eq!((stdouts(&result), code), (vec!["hi\n".into(); 2], 0));
+
+    // One server refuses, so the others do not run it either.
+    let marker = server.dir.path().join("marker");
+    let touch = format!("touch {}", marker.display());
+    let both = [
+        "exec", "--server", "box", "--server", "locked", "--cmd", &touch,
+    ];
+    let (refusal, code) = server.json(&both);
+    let error = refusal["error"].as_str().expect("error");
+    assert!(code == 1 && error.contains("nothing ran") && error.contains("locked"));
+    assert!(!marker.exists());
+
+    // An approved change stops at the first server where it fails.
+    let fails = format!("ls {}/missing", server.dir.path().display());
+    let change = ["exec", "--group", "pair", "--cmd", &fails];
+    let (refusal, _) = server.json(&change);
+    let requests = refusal["approval_requests"].as_array().expect("requests");
+    assert_eq!(requests.len(), 2, "{refusal}");
+    for id in requests {
+        server.approve(id.as_str().expect("id"));
+    }
+    let (result, code) = server.json(&change);
+    assert_ne!(code, 0);
+    assert_ne!(result["results"][0]["exit_code"], 0, "{result}");
+    let second = result["results"][1]["error"].as_str().expect("error");
+    assert!(second.contains("not run"), "{result}");
+}
+
+#[test]
+fn files_are_written_only_where_permitted() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let files = (server.dir.path().canonicalize().expect("path")).join("files");
+    let write = |path: &str, content: &str| {
+        let (text, code) = server.with_input(
+            &["--json", "write", "--group", "pair", "--path", path],
+            content,
+        );
+        (serde_json::from_str::<Value>(&text).expect("json"), code)
+    };
+    let path = files.join("app.conf");
+    let content = "secret = 'x'\n$HOME `id`\n".repeat(20_000);
+    let (result, code) = write(path.to_str().expect("path"), &content);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(fs::read_to_string(&path).expect("read"), content);
+
+    let outside = server.dir.path().join("outside");
+    fs::write(&outside, "before").expect("write");
+    let shown = files.display();
+    for bad in [
+        format!("{shown}/../outside"),
+        "/etc/agent-ssh-test".to_string(),
+        "files/app.conf".to_string(),
+    ] {
+        let (result, code) = write(&bad, "x");
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(
+            code == 1 && error.contains("nothing ran"),
+            "{bad}: {result}"
+        );
+    }
+    let link = files.join("link");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    assert_ne!(write(link.to_str().expect("path"), "x").1, 0);
+    assert_eq!(fs::read_to_string(&outside).expect("read"), "before");
+
+    let log = serde_json::to_string(&server.audit()).expect("log");
+    assert!(log.contains("sha256") && !log.contains("secret = "));
+}
+
+#[test]
+fn pause_stops_everything_until_resume() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let session = server.open(&[]);
+    let socket = session["control_socket_path"].as_str().expect("socket");
+    let (paused, code) = server.json(&["pause", "--note", "incident 7"]);
+    assert_eq!((&paused["sessions_closed"], code), (&json!(1), 0));
+    assert!(!Path::new(socket).exists());
+    for args in [
+        &["exec", "--server", "box", "--cmd", "echo hi"][..],
+        &["session", "open", "--server", "box"],
+    ] {
+        let (refusal, code) = server.json(args);
+        let error = refusal["error"].as_str().unwrap_or_default();
+        assert!(code == 1 && error.contains("incident 7"), "{refusal}");
+    }
+    assert_eq!(server.json(&["resume"]).1, 0);
+    assert_eq!(server.exec("echo hi").1, 0);
+}
+
+#[test]
+fn callers_wait_for_the_operator() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let waiting = |args: &[&str]| server.json(&[args, &["--wait", "20s"]].concat());
+    let requests = || server.json(&["approval", "list"]).0["requests"].clone();
+    let count = |expected: usize| {
+        wait_until("requests", || {
+            requests().as_array().map(Vec::len) == Some(expected)
+        });
+    };
+    // One answer covers the same question on two servers.
+    let group = ["exec", "--group", "pair", "--cmd", "echo $HOME"];
+    thread::scope(|scope| {
+        let caller = scope.spawn(|| waiting(&group));
+        count(2);
+        let shown = server.answer("a");
+        assert_eq!(shown.matches("approve, decline").count(), 1, "{shown}");
+        assert!(shown.contains("box, box2"), "{shown}");
+        let (result, code) = caller.join().expect("caller");
+        assert_eq!(
+            (result["results"].as_array().map(Vec::len), code),
+            (Some(2), 0)
+        );
+    });
+    // Declining ends the wait, and does not make another request.
+    thread::scope(|scope| {
+        let caller = scope.spawn(|| waiting(&["exec", "--server", "box", "--cmd", "echo $PATH"]));
+        count(1);
+        server.answer("d");
+        let (result, code) = caller.join().expect("caller");
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(code == 1 && error.contains("declined"), "{result}");
+        assert_eq!(requests(), json!([]));
+    });
+    // Approving a profile approves only the arguments that were shown.
+    let say =
+        |word: &str| server.json(&["exec", "--server", "box", "--profile", "say", "--arg", word]);
+    let id = say("word=yes").0["approval_request"].clone();
+    server.approve(id.as_str().expect("id"));
+    assert!(say("word=no").0["error"].is_string());
+    assert_eq!(say("word=yes").0["stdout"], "-w yes\n");
+}
+
+struct Mcp {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Mcp {
+    fn start(server: &Server) -> Self {
+        let mut child = server
+            .command(&["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("mcp");
+        let output = BufReader::new(child.stdout.take().expect("stdout"));
+        Self { child, output }
+    }
+
+    fn send(&mut self, id: u32, name: &str, arguments: &Value) {
+        let call = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        writeln!(self.child.stdin.as_mut().expect("stdin"), "{call}").expect("send");
+    }
+
+    /// The id and content of the next answer.
+    fn next(&mut self) -> (Value, Value) {
+        let mut line = String::new();
+        self.output.read_line(&mut line).expect("read");
+        let mut answer: Value = serde_json::from_str(&line).expect("json");
+        (
+            answer["id"].take(),
+            answer["result"]["structuredContent"].take(),
+        )
+    }
+
+    fn call(&mut self, name: &str, arguments: &Value) -> Value {
+        self.send(1, name, arguments);
+        self.next().1
+    }
+}
+
+#[test]
+fn mcp_answers_while_commands_run_and_follows_the_config() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&server);
+    mcp.send(1, "run", &json!({ "server": "box", "command": "sleep 2" }));
+    mcp.send(2, "list_hosts", &json!({}));
+    assert_eq!(
+        mcp.next().0,
+        2,
+        "a slow command must not delay the next call"
+    );
+    assert_eq!(mcp.next().0, 1);
+
+    let slow = json!({ "server": "box", "command": "sleep 2; echo done", "background": true });
+    let job = mcp.call("run", &slow);
+    assert_eq!(job["status"], "running", "{job}");
+    let result = mcp.call("job_result", &json!({ "job_id": job["job_id"] }));
+    assert_eq!(result["stdout"], "done\n", "{result}");
+
+    let long = json!({ "group": "pair", "command": "seq 200000" });
+    let result = mcp.call("run", &long);
+    assert!(result.to_string().len() < 60_000);
+    let stdout = result["results"][1]["stdout"].as_str().expect("stdout");
+    assert!(stdout.starts_with("1\n2\n") && stdout.ends_with("\n200000\n"));
+
+    let hello = json!({ "server": "box", "command": "echo hi" });
+    assert_eq!(mcp.call("run", &hello)["stdout"], "hi\n");
+    let config = server.dir.path().join("agent-ssh.toml");
+    let text = fs::read_to_string(&config).expect("config");
+    fs::write(&config, text.replace("\"echo [-n] * ...\", ", "")).expect("config");
+    let refusal = mcp.call("run", &hello);
+    assert!(refusal["error"].is_string(), "removed rule: {refusal}");
+
+    // When the client goes, a call that waits for approval ends too.
+    let ask = json!({ "server": "box", "command": "echo $HOME", "wait_seconds": 600 });
+    mcp.send(1, "run", &ask);
+    thread::sleep(Duration::from_millis(300));
+    drop(mcp.child.stdin.take());
+    wait_until("the server to stop", || {
+        mcp.child.try_wait().expect("wait").is_some()
+    });
 }

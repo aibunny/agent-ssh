@@ -4,10 +4,13 @@
 //! grant's file uses it, so only one of several racing callers can succeed.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use agent_ssh_common::SessionMode;
@@ -20,13 +23,18 @@ use crate::{BrokerError, files};
 /// Stops a caller from flooding the operator or the disk.
 const MAX_PENDING_REQUESTS: usize = 100;
 const REQUEST_TTL_SECONDS: i64 = 24 * 60 * 60;
+const ANSWER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What a request asks for and a grant permits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalScope {
-    /// One execution of a named profile.
-    Profile(String),
+    /// One execution of a named profile. A request names the arguments; a grant
+    /// without them permits any.
+    Profile {
+        name: String,
+        args: Option<BTreeMap<String, String>>,
+    },
     /// Opening one session in the given mode.
     Session(SessionMode),
     /// Every command the named set covers, until the grant expires.
@@ -39,12 +47,29 @@ impl ApprovalScope {
     fn is_single_use(&self) -> bool {
         !matches!(self, Self::Commands(_))
     }
+
+    /// Whether a grant with this scope permits `need`.
+    fn covers(&self, need: &Self) -> bool {
+        match (self, need) {
+            (Self::Profile { name, args: None }, Self::Profile { name: needed, .. }) => {
+                name == needed
+            }
+            _ => self == need,
+        }
+    }
 }
 
 impl fmt::Display for ApprovalScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Profile(name) => write!(f, "profile '{name}'"),
+            Self::Profile { name, args } => {
+                write!(f, "profile '{name}'")?;
+                for (index, (name, value)) in args.iter().flatten().enumerate() {
+                    let separator = if index == 0 { " with" } else { "," };
+                    write!(f, "{separator} {name}={}", printable(value))?;
+                }
+                Ok(())
+            }
             Self::Session(mode) => write!(f, "opening one {mode} session"),
             Self::Commands(name) => write!(f, "command set '{name}'"),
             Self::Command(command) => write!(f, "command: {}", printable(command)),
@@ -80,6 +105,9 @@ pub struct ApprovalRequest {
     pub id: String,
     pub server: String,
     pub scope: ApprovalScope,
+    /// The command that led to the request.
+    #[serde(default)]
+    pub command: Option<String>,
     pub actor: String,
     pub requested_at_unix: i64,
 }
@@ -87,6 +115,7 @@ pub struct ApprovalRequest {
 pub(crate) struct ApprovalStore {
     grants: PathBuf,
     requests: PathBuf,
+    command: Option<String>,
 }
 
 impl ApprovalStore {
@@ -94,6 +123,38 @@ impl ApprovalStore {
         Self {
             grants: data_dir.join("approvals"),
             requests: data_dir.join("requests"),
+            command: None,
+        }
+    }
+
+    /// Show `command` to the operator in any request this store records.
+    pub fn for_command(mut self, command: &str) -> Self {
+        self.command = Some(command.to_string());
+        self
+    }
+
+    /// Wait until the operator answers a request. `None` if nobody did in time.
+    pub fn wait(
+        &self,
+        id: &str,
+        server: &str,
+        scope: &ApprovalScope,
+        stop: impl Fn() -> bool,
+        deadline: Instant,
+    ) -> Option<bool> {
+        loop {
+            let answered = !self.requests().iter().any(|(_, request)| request.id == id);
+            // The grant is written before the request is deleted.
+            if self.is_granted(None, server, scope) {
+                return Some(true);
+            }
+            if answered {
+                return Some(false);
+            }
+            if stop() || Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(ANSWER_POLL_INTERVAL);
         }
     }
 
@@ -114,7 +175,7 @@ impl ApprovalStore {
         self.grants();
         write(&self.grants, &grant.id, &grant)?;
         for (path, request) in read_all::<ApprovalRequest>(&self.requests) {
-            if grant.scope == request.scope && grant.servers.contains(&request.server) {
+            if grant.scope.covers(&request.scope) && grant.servers.contains(&request.server) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -157,7 +218,7 @@ impl ApprovalStore {
     ) -> Vec<(PathBuf, ApprovalGrant)> {
         let mut grants = self.grants();
         grants.retain(|(_, grant)| {
-            grant.scope == *scope
+            grant.scope.covers(scope)
                 && grant.servers.iter().any(|granted| granted == server)
                 && id.is_none_or(|id| id == grant.id)
         });
@@ -256,6 +317,7 @@ impl ApprovalStore {
             id: new_id(),
             server: server.to_string(),
             scope: scope.clone(),
+            command: self.command.clone(),
             actor: actor.to_string(),
             requested_at_unix: now(),
         };
@@ -316,7 +378,10 @@ mod tests {
     }
 
     fn logs() -> ApprovalScope {
-        ApprovalScope::Profile("logs".to_string())
+        ApprovalScope::Profile {
+            name: "logs".to_string(),
+            args: None,
+        }
     }
 
     fn prod() -> Vec<String> {
@@ -373,6 +438,56 @@ mod tests {
             });
             assert_eq!(used, 1);
         }
+    }
+
+    #[test]
+    fn approved_profile_request_covers_only_its_arguments() {
+        let (_dir, store) = store();
+        let with = |service: &str| ApprovalScope::Profile {
+            name: "logs".to_string(),
+            args: Some(BTreeMap::from([(
+                "service".to_string(),
+                service.to_string(),
+            )])),
+        };
+        store.grant(prod(), with("web"), None, 60).expect("grant");
+        store
+            .consume("a", None, "prod", &with("db"))
+            .expect_err("other arguments");
+        store
+            .consume("a", None, "prod", &with("web"))
+            .expect("same");
+
+        store.grant(prod(), logs(), None, 60).expect("grant");
+        store.consume("a", None, "prod", &with("db")).expect("any");
+        assert_eq!(with("db").to_string(), "profile 'logs' with service=db");
+    }
+
+    #[test]
+    fn waiting_ends_when_the_operator_answers() {
+        let (_dir, store) = store();
+        let ask = || match store.check("a", None, "prod", &logs()) {
+            Err(BrokerError::ApprovalRequired {
+                request: Some(id), ..
+            }) => id,
+            other => panic!("{other:?}"),
+        };
+        let wait = |id: &str, millis| {
+            let deadline = Instant::now() + Duration::from_millis(millis);
+            store.wait(id, "prod", &logs(), || false, deadline)
+        };
+        let id = ask();
+        assert_eq!(wait(&id, 0), None);
+        store.revoke(&id).expect("decline");
+        assert_eq!(wait(&id, 0), Some(false));
+
+        let id = ask();
+        let answer = thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait(&id, 10_000));
+            store.grant(prod(), logs(), None, 60).expect("grant");
+            waiting.join().expect("wait")
+        });
+        assert_eq!(answer, Some(true));
     }
 
     #[test]

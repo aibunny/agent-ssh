@@ -4,10 +4,12 @@ mod command;
 mod error;
 mod executor;
 mod files;
+mod pause;
 mod planner;
 mod render;
 mod session;
 mod signer;
+mod write;
 
 pub use approval::{ApprovalGrant, ApprovalRequest, ApprovalScope, printable};
 pub use audit::{AuditFilter, AuditLogger, AuditReader};
@@ -18,3 +20,4 @@ pub use planner::{
     RunRequest, ServerDetails, Target,
 };
 pub use session::OpenSessionRequest;
+pub use write::MAX_CONTENT_BYTES;

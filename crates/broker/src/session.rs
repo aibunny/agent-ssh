@@ -91,6 +91,7 @@ impl Broker {
     ) -> Result<SessionRecord, BrokerError> {
         let alias = request.server_alias.as_str();
         let server = self.server(alias)?;
+        self.require_running()?;
         if server.auth_method == AuthMethod::LegacyPassword {
             return Err(BrokerError::SessionNotSupported {
                 server: alias.to_string(),
@@ -150,9 +151,11 @@ impl Broker {
             .and_then(|grant| {
                 session.approval_reference = grant.map(|grant| grant.id);
                 self.save_session(&session)
-            });
+            })
+            // The operator may have paused while this was connecting.
+            .and_then(|()| self.require_running());
         if let Err(error) = finished {
-            executor::control(&session, "exit");
+            let _ = self.end_session(&session);
             return Err(error);
         }
         Ok(session)

@@ -57,7 +57,11 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct CommandSetConfig {
     pub description: Option<String>,
+    #[serde(default)]
     pub rules: Vec<String>,
+    /// Paths of files that a caller may replace.
+    #[serde(default)]
+    pub write: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +356,12 @@ fn validate_config(raw: RawConfig) -> Result<Config, ValidationError> {
     {
         if let Err(reason) = ServerAlias::new(name) {
             issues.push(format!("{section}.{name}: {reason}"));
+        }
+    }
+
+    for (name, set) in &raw.commands {
+        if set.rules.is_empty() && set.write.is_empty() {
+            issues.push(format!("commands.{name} needs rules or write"));
         }
     }
 

@@ -31,6 +31,13 @@ pub enum BrokerError {
         server: String,
         scope: ApprovalScope,
     },
+    #[error("the operator declined {scope} on '{server}'; do not ask again unless they say so")]
+    ApprovalDeclined {
+        server: String,
+        scope: ApprovalScope,
+    },
+    #[error("the operator paused agent-ssh, so nothing can run{}", reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default())]
+    Paused { reason: Option<String> },
     #[error("no approval or request has the id '{id}'")]
     ApprovalNotFound { id: String },
     #[error("cannot grant this approval: {reason}")]

@@ -13,11 +13,111 @@ const OPERATORS: [&str; 4] = ["&&", "||", "|", ";"];
 const REDIRECTIONS: [&str; 3] = ["2>&1", "2>/dev/null", ">/dev/null"];
 
 /// Programs that run code given as an argument.
-const RUNS_ITS_ARGUMENTS: [&str; 27] = [
-    "awk", "bash", "csh", "dash", "doas", "env", "eval", "exec", "fish", "gawk", "ksh", "lua",
-    "mawk", "nice", "node", "nohup", "perl", "php", "python", "python3", "ruby", "sed", "sh",
-    "ssh", "timeout", "xargs", "zsh",
+const RUNS_ITS_ARGUMENTS: &[&str] = &[
+    "ash",
+    "at",
+    "awk",
+    "bash",
+    "batch",
+    "bun",
+    "busybox",
+    "chroot",
+    "command",
+    "crontab",
+    "csh",
+    "dash",
+    "deno",
+    "doas",
+    "emacs",
+    "env",
+    "eval",
+    "exec",
+    "expect",
+    "fish",
+    "flock",
+    "gawk",
+    "ionice",
+    "ksh",
+    "lua",
+    "luajit",
+    "mawk",
+    "nawk",
+    "nice",
+    "node",
+    "nodejs",
+    "nohup",
+    "nsenter",
+    "osascript",
+    "parallel",
+    "perl",
+    "php",
+    "pkexec",
+    "pwsh",
+    "python",
+    "rsync",
+    "ruby",
+    "runuser",
+    "script",
+    "sed",
+    "setpriv",
+    "setsid",
+    "sh",
+    "source",
+    "ssh",
+    "stdbuf",
+    "strace",
+    "su",
+    "sudo",
+    "systemd-run",
+    "taskset",
+    "tclsh",
+    "tcsh",
+    "time",
+    "timeout",
+    "tmux",
+    "toybox",
+    "unshare",
+    "vi",
+    "vim",
+    "watch",
+    "xargs",
+    "zsh",
 ];
+
+/// Programs that run a command in a container after one of `RUN_VERBS`.
+const RUNS_IN_CONTAINERS: &[&str] = &[
+    "crictl", "docker", "incus", "kubectl", "lxc", "nerdctl", "oc", "podman",
+];
+const RUN_VERBS: [&str; 3] = ["exec", "run", "debug"];
+
+/// Flags of otherwise harmless programs whose value is a command.
+const FLAGS_THAT_RUN: &[&str] = &[
+    "--checkpoint-action",
+    "--exec",
+    "--open-files-in-pager",
+    "--pre",
+    "--receive-pack",
+    "--rsh",
+    "--rsync-path",
+    "--to-command",
+    "--upload-pack",
+    "--use-compress-program",
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+];
+
+/// The program without its directory and version, so that `/usr/bin/python3.12` is `python`.
+fn program_name(word: &str) -> &str {
+    let name = word.rsplit('/').next().unwrap_or(word);
+    let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'));
+    if unversioned.is_empty() {
+        name
+    } else {
+        unversioned
+    }
+}
 
 /// Whether the word after this one is the value of a `sudo` flag.
 fn sudo_flag_needs_value(word: &str) -> bool {
@@ -66,7 +166,7 @@ struct Flag {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Pattern {
+pub(crate) enum Pattern {
     Any,
     Prefix(String),
     Exact(String),
@@ -90,7 +190,15 @@ impl Pattern {
         })
     }
 
-    fn matches(&self, value: &str) -> bool {
+    /// An absolute path of a file, or a prefix ending in `*`.
+    pub fn parse_path(text: &str) -> Result<Self, String> {
+        if !text.starts_with('/') || text.split('/').any(|part| part == "..") {
+            return Err("must be an absolute path without '..'".to_string());
+        }
+        Self::parse(text)
+    }
+
+    pub fn matches(&self, value: &str) -> bool {
         match self {
             Self::Any => true,
             Self::Prefix(prefix) => {
@@ -168,14 +276,35 @@ impl CommandRule {
                 })
                 .ok_or("a sudo rule must name the program it runs")?;
         }
-        let name = program.rsplit('/').next().unwrap_or(program);
+        let name = program_name(program);
         let open_ended = self.operands.contains(&Pattern::Any)
             || (self.flags.iter()).any(|flag| flag.value == Some(Pattern::Any));
-        if open_ended && RUNS_ITS_ARGUMENTS.contains(&name) {
-            return Err(format!(
+        let runs_argument = |word: &str| RUNS_ITS_ARGUMENTS.contains(&program_name(word));
+        let refuse = |name: &str| {
+            Err(format!(
                 "'{name}' runs what it is given, so '*' or a free flag value would permit any command; \
                  list exact arguments, or use allow_unrestricted_sessions"
-            ));
+            ))
+        };
+        if open_ended && runs_argument(program) {
+            return refuse(name);
+        }
+        if RUNS_IN_CONTAINERS.contains(&name)
+            && let Some(verb) = (self.words.iter()).position(|w| RUN_VERBS.contains(&w.as_str()))
+        {
+            if open_ended && let Some(word) = self.words[verb..].iter().find(|w| runs_argument(w)) {
+                return refuse(word);
+            }
+            if self.repeats && self.operands.last() == Some(&Pattern::Any) {
+                return refuse(name);
+            }
+        }
+        for flag in &self.flags {
+            let runs = FLAGS_THAT_RUN.contains(&flag.name.as_str())
+                || (name == "git" && flag.name == "-c" && self.words.len() == 1);
+            if runs && !matches!(flag.value, Some(Pattern::Exact(_))) {
+                return refuse(&flag.name);
+            }
         }
         Ok(())
     }
@@ -344,7 +473,7 @@ impl CommandLine {
     }
 }
 
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     if !word.is_empty() && is_safe_literal_token(word) {
         word.to_string()
     } else {
@@ -540,6 +669,13 @@ mod tests {
             "sudo -uroot bash *",
             "sudo LANG=C bash *",
             "sudo -u postgres *",
+            "/usr/bin/python3.12 *",
+            "docker exec app sh [-c=]",
+            "docker exec * ...",
+            "kubectl exec [-n=] deploy/api -- bash *",
+            "git [-c=] status",
+            "find [-exec=] /srv/*",
+            "tar [-x --to-command=] /srv/*",
             "/usr/bin/python3 [-c=]",
             "sudo *",
             "sudo -n env *",
