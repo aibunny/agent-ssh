@@ -83,16 +83,17 @@ curl -fsSL --output "${TMP_DIR}/${ARCHIVE}" "${URL}"
 
 # ── Verify checksum ───────────────────────────────────────────────────────────
 
-verify_checksum() {
+verify_checksum() (
+    cd "${TMP_DIR}"
     if command -v sha256sum >/dev/null 2>&1; then
-        grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS" | sha256sum -c -
+        grep " ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -
     elif command -v shasum >/dev/null 2>&1; then
-        grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS" | shasum -a 256 -c -
+        grep " ${ARCHIVE}\$" SHA256SUMS | shasum -a 256 -c -
     else
         echo "error: need sha256sum or shasum to check the download" >&2
         exit 1
     fi
-}
+)
 
 CHECKSUMS_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/SHA256SUMS"
 if curl -fsSL --output "${TMP_DIR}/SHA256SUMS" "${CHECKSUMS_URL}" 2>/dev/null; then
