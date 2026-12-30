@@ -15,7 +15,7 @@ class AgentSsh < Formula
   desc "Security-first SSH broker — run named commands on named servers without exposing credentials"
   homepage "https://github.com/aibunny/agent-ssh"
   license "MIT"
-  version "0.2.0"
+  version "0.3.0"
 
   # ---------------------------------------------------------------------------
   # Prebuilt binaries — updated automatically by the release workflow.
@@ -24,20 +24,20 @@ class AgentSsh < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-aarch64-apple-darwin.tar.gz"
-      sha256 "3a0597a80b63c464cecec6cb3e1247f9b85ff6010491722968eb05b167f126b7"
+      sha256 "acf1b9a0ff97b8ac127b80e9bd96961eca6c1de2c0dfcae767eee84d62eda7f1"
     else
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-x86_64-apple-darwin.tar.gz"
-      sha256 "48f396534c7b609ba8c1f601f076b066addb64e6f204859411a223ca6a07079b"
+      sha256 "a814e94b4895659976a822019aa4c69d3f0e6a77b5561a21f070f87e7ef2a612"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "00b0fb527d964b29da78770ceb41eb250f4c15c579d478dec9dd535bfcb1d7e4"
+      sha256 "633782a30c0a6c80eff3ab50ca40ffa408ed0dcb4af8c2a40d913ae37162fb08"
     else
       url "https://github.com/aibunny/agent-ssh/releases/download/v#{version}/agent-ssh-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "1f5000e96ccfb05945fa42f366c5b8a4b87858fbf8d08b049c7dcdfbc8bef523"
+      sha256 "b13f2a2d53344029618ffae7d1f88e4097173a24d2161c703fc286a711599c95"
     end
   end
 
