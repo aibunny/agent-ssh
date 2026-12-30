@@ -20,38 +20,40 @@ jobs:
             os: ubuntu-22.04
             archive_ext: tar.gz
             deb: true
-            cross: false
 
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-22.04-arm
             archive_ext: tar.gz
-            deb: false
-            cross: true
+            deb: true
 
           - target: x86_64-apple-darwin
             os: macos-14
             archive_ext: tar.gz
             deb: false
-            cross: false
 
           - target: aarch64-apple-darwin
             os: macos-14
             archive_ext: tar.gz
             deb: false
-            cross: false
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check tag matches workspace version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[workspace\.d/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [ "$GITHUB_REF_NAME" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version ${version}"
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install cross
-        if: matrix.cross == true
-        run: cargo install cross --locked
 
       - name: Install cargo-deb
         if: matrix.deb == true
@@ -61,11 +63,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --locked --target "${{ matrix.target }}" -p agent-ssh-cli
-          else
-            cargo build --release --locked --target "${{ matrix.target }}" -p agent-ssh-cli
-          fi
+          cargo build --release --locked --target "${{ matrix.target }}" -p agent-ssh-cli
 
       - name: Build .deb package
         if: matrix.deb == true
@@ -90,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          shasum -a 256 * > SHA256SUMS
+          shasum -a 256 -- * > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload artifacts
@@ -127,7 +125,7 @@ jobs:
           set -euo pipefail
           cd dist
           rm -f SHA256SUMS
-          shasum -a 256 * > SHA256SUMS
+          shasum -a 256 -- * > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub release
@@ -147,7 +145,7 @@ jobs:
 
             ### Debian / Ubuntu
             ```sh
-            sudo dpkg -i agent-ssh_*_amd64.deb
+            sudo dpkg -i agent-ssh_*_"$(dpkg --print-architecture)".deb
             ```
 
             ### Manual binary install
@@ -186,60 +184,12 @@ jobs:
           set -euo pipefail
           find dist -maxdepth 2 -type f | sort
 
-      - name: Update formula SHA256 values
+      - name: Update formula
         shell: bash
         run: |
           set -euo pipefail
-
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-
-          sha_for() {
-            local file="$1"
-            shasum -a 256 "$file" | awk '{print $1}'
-          }
-
-          MACOS_ARM64_ARCHIVE="dist/agent-ssh-aarch64-apple-darwin.tar.gz"
-          MACOS_X86_64_ARCHIVE="dist/agent-ssh-x86_64-apple-darwin.tar.gz"
-          LINUX_ARM64_ARCHIVE="dist/agent-ssh-aarch64-unknown-linux-gnu.tar.gz"
-          LINUX_X86_64_ARCHIVE="dist/agent-ssh-x86_64-unknown-linux-gnu.tar.gz"
-
-          [ -f "$MACOS_ARM64_ARCHIVE" ]
-          [ -f "$MACOS_X86_64_ARCHIVE" ]
-          [ -f "$LINUX_ARM64_ARCHIVE" ]
-          [ -f "$LINUX_X86_64_ARCHIVE" ]
-
-          MACOS_ARM64_SHA="$(sha_for "$MACOS_ARM64_ARCHIVE")"
-          MACOS_X86_64_SHA="$(sha_for "$MACOS_X86_64_ARCHIVE")"
-          LINUX_ARM64_SHA="$(sha_for "$LINUX_ARM64_ARCHIVE")"
-          LINUX_X86_64_SHA="$(sha_for "$LINUX_X86_64_ARCHIVE")"
-
-          python3 - <<PY
-          from pathlib import Path
-          import re
-
-          path = Path("Formula/agent-ssh.rb")
-          text = path.read_text()
-
-          replacements = {
-              "PLACEHOLDER_MACOS_ARM64": "${MACOS_ARM64_SHA}",
-              "PLACEHOLDER_MACOS_X86_64": "${MACOS_X86_64_SHA}",
-              "PLACEHOLDER_LINUX_ARM64": "${LINUX_ARM64_SHA}",
-              "PLACEHOLDER_LINUX_X86_64": "${LINUX_X86_64_SHA}",
-          }
-
-          for old, new in replacements.items():
-              text = text.replace(old, new)
-
-          text = re.sub(
-              r'(^\\s*version\\s+")([^"]+)(")',
-              rf'\\g<1>${VERSION}\\g<3>',
-              text,
-              flags=re.MULTILINE,
-          )
-
-          path.write_text(text)
-          PY
+          (cd dist && shasum -a 256 ./*.tar.gz | sed 's| \./| |' > SHA256SUMS)
+          ./scripts/update-formula.sh "${GITHUB_REF_NAME#v}" dist/SHA256SUMS
 
       - name: Commit formula update
         shell: bash
